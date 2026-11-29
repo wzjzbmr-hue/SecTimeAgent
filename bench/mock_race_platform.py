@@ -131,6 +131,27 @@ def _probe_http(host: str, port: int, path: str = "/", timeout: float = 2.0) -> 
         return False
 
 
+def _dispatch_queue(orch_raw: dict[str, Any]) -> list[str]:
+    """Question ids in the order the orchestrator will launch them next: pending pool before
+    revisit, attachments before scenes, difficulty 1/2/3 before the rest, higher score first,
+    then id - the same key as cairn.race.orchestrator.TrackedQuestion.priority_key. An
+    orchestrator that writes its own `dispatch_queue` is followed as is."""
+    own = orch_raw.get("dispatch_queue")
+    if isinstance(own, list):
+        return [str(x) for x in own]
+
+    def key(item: tuple[str, dict[str, Any]]) -> tuple:
+        qid, q = item
+        diff = q.get("difficulty")
+        return (0 if not q.get("has_scene") else 1, diff if diff in (1, 2, 3) else 2, -float(q.get("score") or 0), int(q.get("all_user_solved") or 0), qid)
+
+    questions = orch_raw.get("questions") or {}
+    out: list[str] = []
+    for pool in ("pending", "revisit"):
+        out += [qid for qid, _ in sorted(((k, v) for k, v in questions.items() if isinstance(v, dict) and v.get("status") == pool), key=key)]
+    return out
+
+
 class DockerSceneManager:
     """Manages real Docker target containers (single-container or multi-container intranet)."""
 
@@ -1301,7 +1322,11 @@ class MockRacePlatformState:
                                 int(p.get("working_intent_count") or 0),
                             )
                             cached_detail = self._cairn_proj_detail_cache.get(pid)
-                            if cached_detail and cached_detail[0] == proj_sig:
+                            # An active project's detail keeps changing while this key does not:
+                            # the claiming worker and every 3 s heartbeat. Serving it from cache froze
+                            # the heartbeat at the claim time, so the cockpit raised "Worker 心跳过期 /
+                            # 疑似卡死" on every question 90 s after launch (measured 2026-11-29).
+                            if cached_detail and cached_detail[0] == proj_sig and p.get("status") != "active":
                                 entry["recent_facts"] = cached_detail[1]
                                 entry["active_intents"] = cached_detail[2]
                             else:
@@ -1816,6 +1841,37 @@ class MockRacePlatformState:
                     }
                 )
 
+            # "what runs next", in the orchestrator's launch order. Container challenges (the
+            # organizer's docker) only start while a scene slot is free (--max-scenes, 2 in the
+            # contest); attachment challenges start while --max-attachments allows them.
+            dispatch_queue = _dispatch_queue(orch_raw)
+            view_by_id = {view["id"]: view for view in questions_view}
+            queue_position = {qid: i + 1 for i, qid in enumerate(dispatch_queue)}
+            for view in questions_view:
+                view["queue_position"] = queue_position.get(view["id"])
+                view["launch_next"] = False
+            scene_queue = [qid for qid in dispatch_queue if view_by_id.get(qid, {}).get("has_scene", True)]
+            attachment_ids = set(dispatch_queue) - set(scene_queue)
+            attachment_queue = [qid for qid in dispatch_queue if qid in attachment_ids]
+            scene_capacity = max(1, int(orch_raw.get("effective_max_scenes") or 1))
+            free_scenes = max(0, scene_capacity - int(orch_raw.get("active_scenes") or 0))
+            max_att = orch_raw.get("max_attachments")
+            attachment_capacity = None if not isinstance(max_att, (int, float)) else max(1, int(max_att))
+            free_attachments = None if attachment_capacity is None else max(0, attachment_capacity - int(orch_raw.get("active_attachments") or 0))
+            # what comes next, up to the capacity of each pool: the first ones start as soon as
+            # a slot frees (or right now when one is free)
+            next_scene = scene_queue[:scene_capacity]
+            next_attachments = attachment_queue if attachment_capacity is None else attachment_queue[:attachment_capacity]
+            for qid in next_scene + next_attachments:
+                view_by_id[qid]["launch_next"] = True
+            running_by_kind = {
+                kind: [view["id"] for view in questions_view
+                       if (view["has_scene"] is (kind == "scene"))
+                       and (view["states"]["schedule"]["code"] in ("running", "external_active")
+                            or view["states"]["env"]["code"] in ("starting", "running"))]
+                for kind in ("scene", "attachment")
+            }
+
             taxonomy = cockpit_models.build_taxonomy_summary(questions_view)
 
             # Build Current Execution Focus & Idle Diagnosis (D07)
@@ -1824,6 +1880,7 @@ class MockRacePlatformState:
                     "challenge_id": q["id"],
                     "name": q["name"],
                     "category": q["canonical_category"],
+                    "has_scene": q["has_scene"],
                     "attempt_id": q["active_attempt_id"],
                     "states": q["states"],
                     "stall": q["stall"],
@@ -1957,6 +2014,14 @@ class MockRacePlatformState:
                     "active_scenes": orch_raw.get("active_scenes"),
                     "active_attachments": orch_raw.get("active_attachments"),
                     "max_attachments": orch_raw.get("max_attachments"),
+                    "dispatch_queue": dispatch_queue,
+                    "next_up": dispatch_queue[0] if dispatch_queue else None,
+                    "next_scene": next_scene,
+                    "next_attachments": next_attachments,
+                    "free_scenes": free_scenes,
+                    "free_attachments": free_attachments,
+                    "running_scene_qids": running_by_kind["scene"],
+                    "running_attachment_qids": running_by_kind["attachment"],
                 },
                 "cairn_available": bool((obs.get("cairn") or {}).get("available")),
                 "human_reference_enabled": self.human_ref_store is not None,

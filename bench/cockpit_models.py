@@ -408,7 +408,9 @@ def compute_four_states(
         elif cairn_q.get("status") == "active" and cairn_q.get("fact_count", 0) <= 2 and not intents:
             active_phase = "bootstrap"
             waiting_reason = "等待 Bootstrap Worker 认领或首轮初始化"
-        elif open_unclaimed:
+        elif open_unclaimed and cairn_q.get("status") == "active":
+            # only a live project will ever claim them: a stopped project (released by the
+            # orchestrator) keeps its later intents unclaimed for good
             active_phase = "queued_intent"
             waiting_reason = f"有 {len(open_unclaimed)} 条 Intent 等待空闲 Worker 认领"
 

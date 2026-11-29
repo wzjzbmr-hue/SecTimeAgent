@@ -948,6 +948,13 @@ class RaceOrchestrator:
                 "max_reopens": self.config.max_reopens,
                 "max_attempts": 2,
                 "decisions": list(self.decisions[-80:]),
+                # what runs next, in exactly the order _dispatch_pending picks (pending pool before
+                # revisit), so the cockpit can show "next up" instead of guessing
+                "dispatch_queue": [
+                    q.question_id
+                    for pool in ("pending", "revisit")
+                    for q in sorted((x for x in self.questions.values() if x.status == pool), key=lambda x: x.priority_key())
+                ],
                 "questions": {
                     qid: {
                         "name": q.name,

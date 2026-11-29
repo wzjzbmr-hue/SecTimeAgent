@@ -136,6 +136,13 @@ def _format_tool_input_detail(inp: Any) -> str:
     return _redact_detail(str(inp), 4096)
 
 
+# Cairn Origin puts "Challenge ID: <qid>" into the first user message, and the competition
+# bootstrap template (prompts/competition/bootstrap.md) places it ~2.9k chars in. A 1600-char
+# window never saw it, so in the race configuration every tool / LLM record stayed unattributed
+# (measured 2026-11-29: 0 of 326 turns tagged). 8k is still a tiny regex scan per request.
+QID_SCAN_CHARS = 8192
+
+
 def _infer_qid_from_payload(payload: dict[str, Any]) -> str | None:
     # Fast scan of system + first 2 messages (where Cairn Origin places "Challenge ID: <qid>")
     sys_field = payload.get("system")
@@ -156,13 +163,13 @@ def _infer_qid_from_payload(payload: dict[str, Any]) -> str | None:
                 continue
             content = msg.get("content")
             if isinstance(content, str):
-                m = _QID_PAT.search(content[:1600])
+                m = _QID_PAT.search(content[:QID_SCAN_CHARS])
                 if m:
                     return m.group(1)
             elif isinstance(content, list):
-                for blk in content[:4]:
+                for blk in content[:8]:
                     if isinstance(blk, dict) and isinstance(blk.get("text"), str):
-                        m = _QID_PAT.search(blk["text"][:1600])
+                        m = _QID_PAT.search(blk["text"][:QID_SCAN_CHARS])
                         if m:
                             return m.group(1)
     return None
@@ -622,6 +629,13 @@ def _extract_request_meta(body: bytes, explicit_qid: str | None = None) -> dict[
         thinking_effort = str(payload.get("reasoning_effort"))
     elif isinstance(payload.get("reasoning"), dict) and payload["reasoning"].get("effort"):
         thinking_effort = str(payload["reasoning"]["effort"])
+    # Claude Code sends the effort level as output_config.effort (CLAUDE_CODE_EFFORT_LEVEL, e.g.
+    # {"effort": "max"}) next to thinking.type="adaptive": the effort is the informative part.
+    out_cfg = payload.get("output_config")
+    effort = out_cfg.get("effort") if isinstance(out_cfg, dict) else None
+    if effort:
+        effort = str(effort)
+        thinking_effort = f"effort={effort}" if not thinking_effort or thinking_effort == effort else f"{thinking_effort}·effort={effort}"
     qid = explicit_qid or _infer_qid_from_payload(payload)
     return {
         "requested_model": str(req_model) if req_model else None,

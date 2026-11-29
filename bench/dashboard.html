@@ -365,6 +365,7 @@
 </header>
 
 <main>
+  <section id="runningStrip" aria-live="polite" style="padding:8px 14px;font-size:13px;line-height:1.6;border-bottom:1px solid #1f2a37;"></section>
   <section id="diagBanners" class="diag-banners" aria-live="polite"></section>
   <section id="kpiRow" class="kpi-row"></section>
 
@@ -502,6 +503,7 @@
 // === Client State (preserved across SSE refreshes) ===
 let latestSnap = null;
 let selectedQid = null;
+let selectionPinned = false; // set by an explicit click: the detail panel then stays on that question
 let selectedFocusQid = null;
 let selectedAttemptByQid = {};
 let activeDetailTab = 'exec';
@@ -778,10 +780,17 @@ async function render(snap) {
     `<div class="diag-banner ${esc(d.level)}"><div><b>${esc(d.title)}</b><span>${esc(d.detail)}</span></div></div>`
   ).join('');
 
-  // Auto-select first question BEFORE rendering KPI so KPI Card 2 immediately reflects selected question's Flag ratio!
-  if (!selectedQid && snap.questions && snap.questions.length) {
-    const firstActive = snap.current_focus && snap.current_focus.length ? snap.current_focus[0].challenge_id : snap.questions[0].id;
-    selectedQid = firstActive;
+  // The detail panel follows the running question unless the operator pinned one by clicking.
+  // A selection that no longer exists (platform reset, a new run) is dropped instead of leaving a
+  // stale detail panel next to a fresh focus card (seen 2026-11-29: a morning question stayed on
+  // screen all afternoon while the KPI card and the focus showed two other questions).
+  const focusQidNow = snap.current_focus && snap.current_focus.length ? snap.current_focus[0].challenge_id : null;
+  const qidSetNow = new Set((snap.questions || []).map(x => x.id));
+  if (selectedQid && !qidSetNow.has(selectedQid)) { selectedQid = null; selectionPinned = false; }
+  if (!selectedQid) {
+    selectedQid = focusQidNow || ((snap.questions || [])[0] || {}).id || null;
+  } else if (!selectionPinned && focusQidNow && selectedQid !== focusQidNow) {
+    selectedQid = focusQidNow;
   }
 
   renderKpiRow();
@@ -822,6 +831,7 @@ async function render(snap) {
 
   renderQueue();
   renderCurrentFocus();
+  renderRunningStrip();
   renderDetail();
   renderConnections();
   renderProxyTelemetry();
@@ -832,6 +842,11 @@ async function render(snap) {
 function renderKpiRow() {
   if (!latestSnap) return;
   const sum = latestSnap.summary || {};
+  // the orchestrator's own numbers are the truth about running challenges; the platform's count
+  // only covers scenes this platform started itself
+  const orchNow = latestSnap.orchestrator || {};
+  const runningScenes = orchNow.available ? (orchNow.active_scenes ?? sum.running_scenes) : sum.running_scenes;
+  const maxScenesNow = orchNow.available ? (orchNow.effective_max_scenes ?? sum.max_scenes) : sum.max_scenes;
   const a = latestSnap.audit || {};
   const leaks = (a.credential_leaks || []).length;
   const rateHits = a.rate_limit_hits || 0;
@@ -887,9 +902,9 @@ function renderKpiRow() {
       <div class="sub">${sum.unreleased_questions > 0 ? `下一波约 ${fmtDuration(sum.next_release_in_sec)} 后放出` : '全部题目已放出'}</div>
     </div>
     <div class="kpi">
-      <div class="label"><span>全场靶机槽位</span><span>焦点: ${(latestSnap.current_focus||[]).length}</span></div>
-      <div class="val ${sum.running_scenes >= sum.max_scenes ? 'warn' : 'accent'}">${sum.running_scenes} / ${sum.max_scenes}</div>
-      <div class="sub">附件槽: ${latestSnap.orchestrator && latestSnap.orchestrator.available ? `${latestSnap.orchestrator.active_attachments ?? 0}/${latestSnap.orchestrator.max_attachments ?? '?'}` : '总控未接入'}</div>
+      <div class="label"><span>正在运行的题</span><span>容器题上限 ${esc(String(orchNow.available ? (orchNow.effective_max_scenes ?? sum.max_scenes) : sum.max_scenes))}</span></div>
+      <div class="val ${runningScenes >= maxScenesNow ? 'warn' : 'accent'}">容器题 ${runningScenes} / ${maxScenesNow}</div>
+      <div class="sub">附件题 ${latestSnap.orchestrator && latestSnap.orchestrator.available ? `${latestSnap.orchestrator.active_attachments ?? 0} 道在跑（不占主办方容器，总控参数上限 ${latestSnap.orchestrator.max_attachments ?? '?'}）` : '总控未接入'}</div>
     </div>
     <div class="kpi">
       <div class="label"><span>全场合规与调用口径</span></div>
@@ -922,6 +937,11 @@ function renderQueue() {
     }
     return true;
   });
+  // Running question first, then the orchestrator's launch order (what runs next on top),
+  // then the rest of the unfinished work, finished questions last.
+  const schedRank = q => (['running', 'external_active'].includes(q.states.schedule.code) ? 0
+    : (q.queue_position ? 1 : (q.states.schedule.code === 'revisit' ? 2 : (q.complete ? 4 : 3))));
+  qs.sort((a, b) => schedRank(a) - schedRank(b) || (a.queue_position || 999) - (b.queue_position || 999) || a.id.localeCompare(b.id));
 
   document.getElementById('qCount').textContent = `显示 ${qs.length} / ${(latestSnap.questions || []).length}`;
   const grid = document.getElementById('qGrid');
@@ -946,6 +966,10 @@ function renderQueue() {
       ? `<span class="badge b-err" title="${esc((stall.reasons||[]).join('；'))}">⚠ ${esc(stall.label)}</span>`
       : (stall.level === 'warn' ? `<span class="badge b-warn" title="${esc((stall.reasons||[]).join('；'))}">⚠ ${esc(stall.label)}</span>` : '');
     const skipHtml = q.skipped ? '<span class="badge b-warn">已跳过</span>' : '';
+    const queueHtml = q.launch_next
+      ? `<span class="badge b-run" title="总控下一次就调度这道题">下一个</span>`
+      : (q.queue_position ? `<span class="badge b-muted" title="总控调度顺序">第 ${q.queue_position} 个</span>` : '');
+    const kindName = q.has_scene === false ? '附件题' : '容器题';
     const u = q.llm_usage;
     const llmHint = u && u.calls ? `LLM:${u.calls}轮/${u.tool_calls||0}工具` : `Attempt:${(q.attempts||[]).length}${q.reopen_count ? `·R${q.reopen_count}` : ''}`;
     const qFlags = q.obtained_flags || [];
@@ -960,7 +984,7 @@ function renderQueue() {
       <div class="qhead">
         <div>
           <div class="qtitle">[${esc(q.id)}] ${esc(q.name)}</div>
-          <div class="qsub">${esc(q.canonical_category)} · ${diffName} · ${q.score} 分</div>
+          <div class="qsub">${esc(q.canonical_category)} · ${diffName} · ${q.score} 分 · ${kindName}</div>
         </div>
         <span class="badge ${vCls}">${esc(vTxt)}</span>
       </div>
@@ -968,7 +992,7 @@ function renderQueue() {
         <span class="badge ${sCls}" title="调度状态">${esc(sTxt)}</span>
         <span class="badge ${eCls}" title="环境状态">${esc(eTxt)}</span>
         <span class="badge ${wCls}" title="Worker 状态">${esc(wTxt)}</span>
-        ${stallHtml}${skipHtml}
+        ${queueHtml}${stallHtml}${skipHtml}
       </div>
       <div class="progress ${q.states.verdict.pct === null ? 'na' : ''}"><div style="width:${pct}%"></div></div>
       ${qFlagLine}
@@ -988,9 +1012,66 @@ function renderQueue() {
 
 function selectQuestion(qid) {
   selectedQid = qid;
+  selectionPinned = true; // an explicit click keeps the detail panel on this question
   renderKpiRow();
   renderQueue();
   renderDetail();
+}
+
+function followFocus() {
+  // back to automatic mode: the detail panel follows the running question again
+  selectionPinned = false;
+  const focusQid = latestSnap && latestSnap.current_focus && latestSnap.current_focus.length ? latestSnap.current_focus[0].challenge_id : null;
+  if (focusQid && focusQid !== selectedQid) {
+    selectedQid = focusQid;
+    renderKpiRow();
+    renderQueue();
+    renderDetail();
+  }
+  renderCurrentFocus();
+  renderRunningStrip();
+}
+
+// What the orchestrator launches next, by kind: container challenges (the organizer's docker,
+// at most --max-scenes at a time) and attachment challenges (no organizer container involved).
+function nextUpText() {
+  const o = (latestSnap && latestSnap.orchestrator) || {};
+  const name = id => {
+    const q = (latestSnap.questions || []).find(x => x.id === id);
+    return q ? `${q.id} ${q.name}` : id;
+  };
+  const parts = [];
+  const blocked = n => (n === 0 ? '（名额已满，正在运行的题结束后就开）' : (n === null || n === undefined ? '' : ''));
+  if ((o.next_scene || []).length) parts.push(`容器题 ${o.next_scene.map(name).join('、')}${blocked(o.free_scenes)}`);
+  if ((o.next_attachments || []).length) parts.push(`附件题 ${o.next_attachments.map(name).join('、')}${blocked(o.free_attachments)}`);
+  if (!parts.length) return '无（没有待调度或待回杀的题）';
+  return `${parts.join('；')}（待调度/待回杀共 ${(o.dispatch_queue || []).length} 道）`;
+}
+
+// The one-line answer to "what is running right now", always at the top of the page.
+function renderRunningStrip() {
+  const el = document.getElementById('runningStrip');
+  if (!el || !latestSnap) return;
+  const qs = latestSnap.questions || [];
+  const isAttachment = id => { const q = qs.find(x => x.id === id); return q ? q.has_scene === false : false; };
+  const focus = latestSnap.current_focus || [];
+  const scenes = focus.filter(f => !isAttachment(f.challenge_id));
+  const atts = focus.filter(f => isAttachment(f.challenge_id));
+  const orch = latestSnap.orchestrator || {};
+  const maxScenes = orch.effective_max_scenes || orch.max_scenes || 2;
+  const dim = 'style="color:var(--muted)"';
+  const item = f => `<b>${esc(f.challenge_id)}</b> <span ${dim}>${esc(fmtDuration((f.timers || {}).current_attempt_sec, '00:00:00'))}</span>`;
+  const none = `<span ${dim}>无</span>`;
+  let html;
+  if (!focus.length) {
+    html = `<span ${dim}>当前没有正在运行的题</span> &nbsp;·&nbsp; <b>下一道</b>：${esc(nextUpText())}`;
+  } else {
+    html = `<span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:#22c55e;margin-right:7px;" title="有题正在运行"></span><b>正在运行</b>`
+      + ` &nbsp;容器题 <b>${scenes.length}</b> / ${esc(String(maxScenes))}：${scenes.length ? scenes.map(item).join('、') : none}`
+      + ` &nbsp;｜&nbsp; 附件题 <b>${atts.length}</b> <span ${dim}>（不限）</span>：${atts.length ? atts.map(item).join('、') : none}`
+      + ` &nbsp;｜&nbsp; <b>下一道</b>：${esc(nextUpText())}`;
+  }
+  el.innerHTML = html;
 }
 
 // === Center Top: Pinned Current Execution Focus (D07, Section 5-6) ===
@@ -1011,12 +1092,14 @@ function renderCurrentFocus() {
       <div><b>空闲原因：</b>${esc(idle.reason || '当前无活跃解题任务')}</div>
       <div><b>下次调度条件：</b>${esc(idle.next_condition || '等待新任务或调度器启动')}</div>
       <div><b>最后活动：</b>${lastEv ? `[${esc(fmtClockTime(lastEv.observed_at))}] ${esc(lastEv.message)}` : '尚无活动记录'}</div>
+      <div><b>下一道：</b>${esc(nextUpText())}</div>
     </div>`;
     return;
   }
 
+  const countAtt = list.filter(f => { const q = (latestSnap.questions || []).find(x => x.id === f.challenge_id); return q && q.has_scene === false; }).length;
   badge.className = 'badge b-run';
-  badge.textContent = `${list.length} 个任务执行中`;
+  badge.textContent = `${list.length} 道题正在运行（容器题 ${list.length - countAtt} · 附件题 ${countAtt}）`;
   if (!selectedFocusQid || !list.some(f => f.challenge_id === selectedFocusQid)) {
     selectedFocusQid = list[0].challenge_id;
   }
@@ -1062,6 +1145,7 @@ function renderCurrentFocus() {
         ${stallBadgeHtml}
         <span class="badge ${verdictBadge(st.verdict)[0]}">${esc(verdictBadge(st.verdict)[1])}</span>
         <button type="button" onclick="selectQuestion('${esc(cur.challenge_id)}')">查看详情</button>
+        ${(selectionPinned && selectedQid !== cur.challenge_id) ? '<button type="button" onclick="followFocus()" title="详情区改为跟随正在运行的题">详情跟随此题</button>' : ''}
       </div>
     </div>
     <div class="focus-grid">
@@ -1073,6 +1157,7 @@ function renderCurrentFocus() {
       <div class="fcell"><div class="flabel">最近工具 / 下一步计划</div><div class="fval">${esc(lastToolOrPlan.slice(0, 120))}</div></div>
     </div>
     <div style="margin-top:8px;font-size:11px;color:var(--muted);"><b>最后有效进展：</b>${esc(lastFactText.slice(0, 260))}</div>
+    <div style="margin-top:4px;font-size:11px;color:var(--muted);"><b>下一道：</b>${esc(nextUpText())}</div>
   `;
 }
 
