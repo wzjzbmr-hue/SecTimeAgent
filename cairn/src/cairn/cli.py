@@ -111,6 +111,15 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
 @click.option("--scene-cap-cooldown", envvar="RACE_SCENE_CAP_COOLDOWN", default=60.0, type=float, show_default=True, help="Pause new scene launches this long (s) after AD-162006")
 @click.option("--token-proxy-url", envvar="RACE_TOKEN_PROXY_URL", default=None, help="token_proxy base URL for the per-question token breaker (e.g. http://127.0.0.1:8100)")
 @click.option("--max-tokens-without-flag", envvar="RACE_MAX_TOKENS_WITHOUT_FLAG", default=0, type=int, show_default=True, help="Suspend a run after this many tokens without a new flag (0 = off)")
+@click.option(
+    "--web-lookup",
+    envvar="RACE_WEB_LOOKUP",
+    default="auto",
+    type=click.Choice(["auto", "on", "off"]),
+    show_default=True,
+    help="Server-side web search for Workers: auto = keep it only if the gateway passes the start-up probe",
+)
+@click.option("--web-lookup-calls-limit", envvar="RACE_WEB_LOOKUP_CALLS_LIMIT", default=8, type=int, show_default=True, help="Web searches allowed per question")
 @click.option("--log-level", default="INFO", show_default=True)
 def race(
     race_base_url: str,
@@ -133,6 +142,8 @@ def race(
     scene_cap_cooldown: float,
     token_proxy_url: str | None,
     max_tokens_without_flag: int,
+    web_lookup: str,
+    web_lookup_calls_limit: int,
     log_level: str,
 ):
     """Run the official AI-Race master orchestrator and zero-leak submission bridge."""
@@ -161,5 +172,7 @@ def race(
         token_proxy_url=token_proxy_url,
         proxy_telemetry_token=os.environ.get("PROXY_TELEMETRY_TOKEN", "").strip() or None,
         max_tokens_without_flag=max(0, max_tokens_without_flag),
+        web_lookup=web_lookup,
+        web_lookup_calls_limit=max(1, web_lookup_calls_limit),
     )
     RaceOrchestrator(cfg).run()

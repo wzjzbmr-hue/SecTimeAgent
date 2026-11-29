@@ -65,6 +65,17 @@ def apply_intent_management(
                 intent_id,
                 response.status_code,
             )
+    # Phase 2: sub goals the reason opens or closes (skipped silently on a client without them)
+    for title in management.get("sub_goals_add") or []:
+        create = getattr(client, "create_sub_goal", None)
+        response = create(project_id, title, creator=worker_name) if create else None
+        if response is not None and response.ok:
+            applied["sub_goals_added"] = applied.get("sub_goals_added", 0) + 1
+    for item in management.get("sub_goals_update") or []:
+        update = getattr(client, "update_sub_goal", None)
+        response = update(project_id, item["id"], item["status"]) if update else None
+        if response is not None and response.ok:
+            applied["sub_goals_updated"] = applied.get("sub_goals_updated", 0) + 1
     return applied
 
 

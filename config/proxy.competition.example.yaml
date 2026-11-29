@@ -94,3 +94,10 @@ routes:
     fallbacks:
       - tp_glm
       - ali_glm
+
+# ---------------------------------------------------------------------------
+# 联网查证（Module W，Worker 用的服务端搜索）不在本文件配置，全部走环境变量（见 compose.ubuntu.yaml）：
+#   WEB_LOOKUP_INTERNAL_TOKEN  代理与总控共享的内部令牌（放 .env）；未设置时代理的 /web-lookup 返回 404
+#   WEB_LOOKUP_ENABLED         设为 0 关闭
+#   WEB_LOOKUP_ROUTE           用哪条路由做搜索；留空 = 第一条带 Key 的路由（Anthropic 协议，需支持 web_search 服务端工具）
+# 总控启动时用 --web-lookup auto 探测一次：网关不支持搜索就自动关闭，Worker 的 web-lookup 返回不可用。

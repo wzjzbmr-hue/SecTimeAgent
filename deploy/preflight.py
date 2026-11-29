@@ -10,6 +10,7 @@
   6. 官方比赛平台 question_list 认证与 AD-000000 契约连通性（只读，不启动场景）
   7. Cairn 管理鉴权已启用（未带 Token 访问 /projects 必须返回 401）
   8. 遗留的总控状态文件（演练残留会在 1 小时内被当作比赛状态恢复）
+  9. 联网查证探针（Module W：网关是否支持服务端搜索；不支持只告警，Worker 保持离线）
 """
 from __future__ import annotations
 
@@ -136,6 +137,31 @@ def main() -> int:
         all_ok &= check_item("Token Proxy /health", st == 200 and bool(body.get("ok")), json.dumps(body)[:180])
     except Exception as exc:
         all_ok &= check_item("Token Proxy /health", False, str(exc))
+
+    # Module W is optional: an unsupported gateway only means Workers stay offline, so this is
+    # a warning, never a blocker. The probe is one real search through the provider.
+    internal_token = os.environ.get("WEB_LOOKUP_INTERNAL_TOKEN", "").strip()
+    if internal_token:
+        try:
+            st, body = _http_get_json(
+                f"{args.proxy_url.rstrip('/')}/web-lookup-probe",
+                headers={"X-Internal-Token": internal_token},
+                timeout=90,
+            )
+            web_ok = st == 200 and bool(body.get("ok"))
+            detail = (
+                f"gateway supports server-side search (route={body.get('route')}, {body.get('elapsed_sec')}s)"
+                if web_ok
+                else f"off (Workers stay offline): {body.get('error') or body.get('detail')} [http {st}]"
+            )
+            if web_ok:
+                check_item("Web Lookup (Module W)", True, detail)
+            else:
+                warn_item("Web Lookup (Module W)", detail)
+        except Exception as exc:
+            warn_item("Web Lookup (Module W)", f"off (Workers stay offline): probe failed: {exc}")
+    else:
+        warn_item("Web Lookup (Module W)", "not configured (WEB_LOOKUP_INTERNAL_TOKEN unset): Workers stay offline")
 
     if args.race_base_url and args.agent_token:
         base = args.race_base_url.rstrip("/")

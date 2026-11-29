@@ -24,6 +24,10 @@
 * 本容器共享宿主机网络栈（host 模式），盲 RCE/反弹 Shell 优先使用 `tmux` 常驻 Python/nc 接收器，总结时写明会话名
 * `nmap` 已通过 `/usr/local/bin/nmap` 自动适配非特权连接扫描，直接运行 `nmap -sV <ip>` 即可正常探测端口与版本
 
+# 盘中存档与联网查证
+* **确认即存档**：一旦确认了立足点、凭据、漏洞或关键文件，立刻运行 `cairn-checkpoint --kind foothold|credential|vuln|artifact "<一句话摘要>"`（`--fact "<观察>"` 存普通事实，支持 `-` 从标准输入读）；退出码 3 表示没存上，稍后重试。被超时打断时，已存的存档是下一个 worker 的起点
+* **联网查证**：仅当 `/opt/cairn-poc` 离线资料里没有该组件 / CVE 的资料时，用 `web-lookup "<具体问题>"`（如 `web-lookup "CVE-2024-4577 PHP-CGI 受影响与修复版本"`）经主办方白名单网关做服务端搜索，返回带来源的答案，不能下载文件；每个题目次数有限，不要在简单题上使用
+
 # PoC 资料与专用运行时
 * 离线检索已核查 PoC/模板/知识：`python3 /opt/cairn-poc/poc_catalog.py search <关键词>`（支持 `--cve`、`--kind template|script|knowledge|environment`）
 * 修复版 py3 老 PoC：`/home/kali/pocs/poc-py3-fixed/`（peiqi 修复版在 `/home/kali/pocs/poc-py3-fixed/peiqi/`）

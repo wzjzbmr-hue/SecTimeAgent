@@ -175,6 +175,11 @@ class PiDriver(WorkerDriver):
             "--no-themes",
             "--no-context-files",
         ]
+        # Claude Code loads the competition rules from CLAUDE.md by itself; Pi is told not to
+        # discover context files, so a worker names the file to append to its system prompt.
+        rules_file = worker.env.get("PI_RULES_FILE")
+        if rules_file:
+            argv.extend(["--append-system-prompt", rules_file])
         if enable_tools:
             argv.extend(["--tools", "read,write,edit,bash,grep,find,ls"])
         return [

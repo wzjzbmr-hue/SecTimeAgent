@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 
 from fastapi import HTTPException
 
-from cairn.server.models import Intent, ProjectMeta, ProjectReason
+from cairn.server.models import Finding, Intent, ProjectMeta, ProjectReason, SubGoal
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -46,6 +46,53 @@ def next_intent_id(conn: sqlite3.Connection, project_id: str) -> str:
 
 def next_hint_id(conn: sqlite3.Connection, project_id: str) -> str:
     return _next_scoped_id(conn, "hint", "h", project_id)
+
+
+def next_finding_id(conn: sqlite3.Connection, project_id: str) -> str:
+    return _next_scoped_id(conn, "finding", "fd", project_id)
+
+
+def next_sub_goal_id(conn: sqlite3.Connection, project_id: str) -> str:
+    return _next_scoped_id(conn, "sub_goal", "sg", project_id)
+
+
+def finding_to_model(row: sqlite3.Row) -> Finding:
+    return Finding(
+        id=row["id"],
+        kind=row["kind"],
+        summary=row["summary"],
+        artifact_path=row["artifact_path"],
+        verified=bool(row["verified"]),
+        creator=row["creator"],
+        created_at=row["created_at"],
+    )
+
+
+def build_findings(conn: sqlite3.Connection, project_id: str) -> list[Finding]:
+    rows = conn.execute(
+        "SELECT * FROM findings WHERE project_id = ? ORDER BY verified DESC, created_at, id",
+        (project_id,),
+    ).fetchall()
+    return [finding_to_model(r) for r in rows]
+
+
+def sub_goal_to_model(row: sqlite3.Row) -> SubGoal:
+    return SubGoal(
+        id=row["id"],
+        title=row["title"],
+        status=row["status"],
+        creator=row["creator"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+    )
+
+
+def build_sub_goals(conn: sqlite3.Connection, project_id: str) -> list[SubGoal]:
+    rows = conn.execute(
+        "SELECT * FROM sub_goals WHERE project_id = ? ORDER BY created_at, id",
+        (project_id,),
+    ).fetchall()
+    return [sub_goal_to_model(r) for r in rows]
 
 
 def get_project_or_404(conn: sqlite3.Connection, project_id: str) -> sqlite3.Row:

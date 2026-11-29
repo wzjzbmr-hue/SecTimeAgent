@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
+from cairn.dispatcher.graph_view import build_layered_view
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
 from cairn.dispatcher.runtime.containers import ContainerManager
@@ -59,7 +60,22 @@ def write_graph_snapshot_reference(
     *,
     phase: str,
 ) -> str:
-    path = f"{GRAPH_SNAPSHOT_ROOT}/{phase}-{uuid.uuid4().hex[:12]}/graph.yaml"
+    directory = f"{GRAPH_SNAPSHOT_ROOT}/{phase}-{uuid.uuid4().hex[:12]}"
+    path = f"{directory}/graph.yaml"
+    view_yaml, layered = build_layered_view(graph_yaml)
+    if layered:
+        # high-signal state on top, the whole history one step away (FGS Phase 2)
+        container_manager.write_text_file(container_name, f"{directory}/graph_full.yaml", graph_yaml)
+        container_manager.write_text_file(container_name, path, view_yaml)
+        return (
+            "A layered view of the task graph is stored in this file inside the current container:\n\n"
+            f"{path}\n\n"
+            "Read that file first and treat it as the YAML snapshot for this Graph section: it holds the "
+            "goal, open sub goals, verified findings, hints, the open intents in dispatch order and the "
+            "most recent facts in full; older facts appear as one-line summaries. The complete export is "
+            f"{directory}/graph_full.yaml next to it: read it only when you need the full text of one "
+            "specific older fact."
+        )
     container_manager.write_text_file(container_name, path, graph_yaml)
     return (
         "The graph YAML snapshot is stored in this file inside the current container:\n\n"

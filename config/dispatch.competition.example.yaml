@@ -31,15 +31,18 @@ runtime:
   fgs_scheduling_enabled: false
 
 tasks:
+  # Worker 单轮硬超时 / 收尾（conclude）超时。kimi-k3[1m]+max 实测单轮思考可达 7 分钟以上，
+  # 480s 会把难题的 worker 从中间砍断、90s 不够写收尾事实；难题真正的时间上限由 race 总控
+  # 按难度给的预算决定（480/720/1080s），这里的值只需不早于它。
   bootstrap:
-    timeout: 480
-    conclude_timeout: 90
+    timeout: 900
+    conclude_timeout: 180
   reason:
     timeout: 180
     max_intents: 2
   explore:
-    timeout: 480
-    conclude_timeout: 90
+    timeout: 900
+    conclude_timeout: 180
 
 container:
   image: cairn-worker:competition

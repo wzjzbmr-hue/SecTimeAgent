@@ -17,6 +17,11 @@ services:
     environment:
       TZ: Asia/Shanghai
       CAIRN_ADMIN_TOKEN: ${CAIRN_ADMIN_TOKEN:-}
+      # The race orchestrator runs as `docker compose run ... server /cairn/.venv/bin/cairn race`,
+      # so it inherits this environment: it needs the proxy's Module W token (same value as below)
+      # and may switch the feature with RACE_WEB_LOOKUP=auto|on|off.
+      WEB_LOOKUP_INTERNAL_TOKEN: ${WEB_LOOKUP_INTERNAL_TOKEN:-}
+      RACE_WEB_LOOKUP: ${RACE_WEB_LOOKUP:-auto}
     volumes:
       - ./runtime/cairn:/root/.local/share/cairn
       - ./runtime:/workspace/runtime
@@ -40,6 +45,12 @@ services:
       GLM_CODING_API_KEY: ${GLM_CODING_API_KEY:-}
       GLM_API_KEY: ${GLM_API_KEY:-}
       DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      # Module W: server-side web search for Workers. The internal token guards /web-lookup
+      # (it injects a provider key); the race container gets the same value. WEB_LOOKUP_ENABLED=0
+      # switches the endpoint off; WEB_LOOKUP_ROUTE names the route, empty = first with a key.
+      WEB_LOOKUP_INTERNAL_TOKEN: ${WEB_LOOKUP_INTERNAL_TOKEN:-}
+      WEB_LOOKUP_ENABLED: ${WEB_LOOKUP_ENABLED:-1}
+      WEB_LOOKUP_ROUTE: ${WEB_LOOKUP_ROUTE:-}
     volumes:
       - ./bench:/workspace/bench:ro
       - ./config:/config:ro
@@ -54,6 +65,11 @@ services:
     <<: *runtime
     container_name: cairn-ubuntu-dispatcher
     command: [/cairn/.venv/bin/cairn, dispatch, --config, /config/dispatch.yaml]
+    environment:
+      TZ: Asia/Shanghai
+      # FGS Phase 2: past this many chars a worker gets the layered graph view (full export
+      # stays next to it as graph_full.yaml). 0 = off, every worker reads the whole graph.
+      CAIRN_GRAPH_COMPACT_THRESHOLD: ${CAIRN_GRAPH_COMPACT_THRESHOLD:-16000}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ./config/dispatch.yaml:/config/dispatch.yaml:ro

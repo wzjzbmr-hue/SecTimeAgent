@@ -133,7 +133,7 @@ def _probe_http(host: str, port: int, path: str = "/", timeout: float = 2.0) -> 
 
 def _dispatch_queue(orch_raw: dict[str, Any]) -> list[str]:
     """Question ids in the order the orchestrator will launch them next: pending pool before
-    revisit, attachments before scenes, difficulty 1/2/3 before the rest, higher score first,
+    revisit, attachments before scenes, difficulty 1..5 (unknown -> 2), higher score first,
     then id - the same key as cairn.race.orchestrator.TrackedQuestion.priority_key. An
     orchestrator that writes its own `dispatch_queue` is followed as is."""
     own = orch_raw.get("dispatch_queue")
@@ -143,7 +143,13 @@ def _dispatch_queue(orch_raw: dict[str, Any]) -> list[str]:
     def key(item: tuple[str, dict[str, Any]]) -> tuple:
         qid, q = item
         diff = q.get("difficulty")
-        return (0 if not q.get("has_scene") else 1, diff if diff in (1, 2, 3) else 2, -float(q.get("score") or 0), int(q.get("all_user_solved") or 0), qid)
+        return (
+            0 if not q.get("has_scene") else 1,
+            diff if isinstance(diff, int) and not isinstance(diff, bool) and 1 <= diff <= 5 else 2,
+            -float(q.get("score") or 0),
+            int(q.get("all_user_solved") or 0),
+            qid,
+        )
 
     questions = orch_raw.get("questions") or {}
     out: list[str] = []

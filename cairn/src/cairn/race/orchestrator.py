@@ -20,7 +20,12 @@ import uvicorn
 import requests
 
 from cairn.dispatcher.protocol.client import CairnClient
-from cairn.race.bridge import RaceBridgeState, create_bridge_app
+from cairn.race.bridge import (
+    WEB_LOOKUP_MODES,
+    RaceBridgeState,
+    WebSearchClient,
+    create_bridge_app,
+)
 from cairn.race.client import (
     ERR_SCENE_ABORTED,
     ERR_SCENE_LIMIT,
@@ -79,6 +84,12 @@ class OrchestratorConfig:
     token_proxy_url: str | None = None
     proxy_telemetry_token: str | None = None
     max_tokens_without_flag: int = 0
+    # Module W: server-side web search for Workers, relayed through the token proxy. ``auto``
+    # probes the gateway once at start-up and keeps the feature only if the probe passes; ``on``
+    # skips the probe; ``off`` makes the bridge answer 503. Needs token_proxy_url and
+    # WEB_LOOKUP_INTERNAL_TOKEN (the proxy's).
+    web_lookup: str = "auto"
+    web_lookup_calls_limit: int = 8
     start_at: str | None = None  # ISO-8601 e.g. 2026-01-01T08:30:00+08:00
     end_at: str | None = None    # ISO-8601 e.g. 2026-01-01T12:30:00+08:00
 
@@ -89,7 +100,7 @@ class TrackedQuestion:
     name: str
     direction: str
     score: float
-    difficulty: int  # 1=easy, 2=medium, 3=hard (0/unknown -> treated as 2)
+    difficulty: int  # 1..5, higher = harder (0/unknown -> treated as 2)
     has_scene: bool
     total_flag_num: int
     current_user_solved: int
@@ -117,8 +128,9 @@ class TrackedQuestion:
 
     def priority_key(self) -> tuple[int, int, float, int, str]:
         # Pure attachment challenges (has_scene=False -> 0) and difficulty=1 run first
-        # to lock Top-50 / First-Blood bonuses before long hard scenes.
-        diff_rank = self.difficulty if self.difficulty in (1, 2, 3) else 2
+        # to lock Top-50 / First-Blood bonuses before long hard scenes. 4 and 5 are at
+        # least as hard as 3, so they queue behind it instead of in the middle.
+        diff_rank = self.difficulty if 1 <= self.difficulty <= 5 else 2
         return (1 if self.has_scene else 0, diff_rank, -float(self.score), int(self.all_user_solved), self.question_id)
 
 
@@ -171,6 +183,8 @@ class RaceOrchestrator:
         self.race = race_client or OfficialRaceClient(config.race_base_url, config.agent_token)
         self.cairn = cairn_client or CairnClient(config.cairn_url, admin_token=config.cairn_admin_token)
         self.bridge = bridge_state or RaceBridgeState(self.race)
+        self._wire_checkpoints()
+        self._wire_web_lookup()
         self.questions: dict[str, TrackedQuestion] = {}
         self.decisions: list[dict[str, Any]] = []
         self._decision_seq = 0
@@ -182,6 +196,7 @@ class RaceOrchestrator:
         self._stop_event = threading.Event()
         self._bridge_server: uvicorn.Server | None = None
         self._bridge_thread: threading.Thread | None = None
+        self._web_lookup_thread: threading.Thread | None = None
         self._reconciled = False
         self._reconcile_attempts = 0
         self._launch_pool: ThreadPoolExecutor | None = None
@@ -192,6 +207,74 @@ class RaceOrchestrator:
     @property
     def bridge_url(self) -> str:
         return f"http://{self.config.bridge_host}:{self.config.bridge_port}"
+
+    def _wire_checkpoints(self) -> None:
+        """Phase 2: let the bridge write findings / facts for a project with the orchestrator's
+        own admin client. The Worker only ever holds its project token."""
+        cairn = self.cairn
+
+        def _call(name: str, project_id: str, payload: dict[str, Any]):
+            fn = getattr(cairn, name, None)
+            if fn is None:
+                return None
+            return fn(project_id, **payload)
+
+        self.bridge.finding_writer = lambda pid, p: _call("create_finding", pid, p)
+        self.bridge.fact_writer = lambda pid, p: _call("create_fact", pid, p)
+        self.bridge.flag_recorder = lambda pid, text: _call("flag_accepted", pid, {"description": text})
+
+    def _wire_web_lookup(self) -> None:
+        """Module W: attach the web-search client to the bridge (None = endpoint off). Nothing
+        leaves the host before ``auto`` has probed the gateway in ``_probe_web_lookup``."""
+        mode = (self.config.web_lookup or "off").strip().lower()
+        if mode not in WEB_LOOKUP_MODES:
+            LOG.warning("unknown web_lookup mode %r; web lookup off", self.config.web_lookup)
+            mode = "off"
+        self._web_lookup_mode = mode
+        self.bridge.web_lookup = None
+        if mode == "off":
+            return
+        client = WebSearchClient(
+            self.config.token_proxy_url,
+            os.environ.get("WEB_LOOKUP_INTERNAL_TOKEN", "").strip() or None,
+            calls_limit=self.config.web_lookup_calls_limit,
+        )
+        if not client.configured():
+            LOG.warning(
+                "web lookup is %s but not configured (token proxy URL / WEB_LOOKUP_INTERNAL_TOKEN missing); endpoint answers 503",
+                mode,
+            )
+            client.probe_error = "not configured (token proxy URL or WEB_LOOKUP_INTERNAL_TOKEN missing)"
+        elif mode == "on":
+            client.enabled = True
+        self.bridge.web_lookup = client
+
+    def _probe_web_lookup(self) -> None:
+        """``auto``: one real search through the proxy, on a side thread so the race loop never
+        waits for a slow gateway. Until it finishes, web-lookup answers 503. On, the feature
+        stays for the whole run; off, Workers carry on offline."""
+        client = self.bridge.web_lookup
+        if client is None or self._web_lookup_mode != "auto" or not client.configured():
+            return
+        self._web_lookup_thread = threading.Thread(target=self._run_web_lookup_probe, name="web-lookup-probe", daemon=True)
+        self._web_lookup_thread.start()
+
+    def _run_web_lookup_probe(self) -> None:
+        client = self.bridge.web_lookup
+        started = time.monotonic()
+        try:
+            passed = client.probe()
+        except Exception as exc:  # the probe must never take the orchestrator down
+            LOG.warning("web lookup probe crashed: %s", exc)
+            passed = False
+        if passed:
+            LOG.info("web lookup enabled: gateway supports server-side search (probe %.1fs)", time.monotonic() - started)
+        else:
+            LOG.warning(
+                "web lookup disabled: gateway probe failed after %.1fs (%s); Workers stay offline",
+                time.monotonic() - started,
+                client.probe_error,
+            )
 
     def start_embedded_bridge(self) -> None:
         if self._bridge_thread is not None and self._bridge_thread.is_alive():
@@ -248,7 +331,7 @@ class RaceOrchestrator:
     def _compute_budget(self, difficulty: int, total_flag_num: int) -> int:
         if difficulty == 1:
             base = self.config.base_budget_easy_sec
-        elif difficulty == 3:
+        elif difficulty >= 3:  # 3 and above share the hard budget
             base = self.config.base_budget_hard_sec
         else:
             base = self.config.base_budget_medium_sec
@@ -1020,6 +1103,12 @@ class RaceOrchestrator:
                 "stale_timeout_sec": self.config.stale_timeout_sec,
                 "max_reopens": self.config.max_reopens,
                 "max_attempts": 2,
+                # Module W: whether Workers can ask for a web search in this run, and how often
+                "web_lookup": (
+                    {"mode": self._web_lookup_mode, **self.bridge.web_lookup.status()}
+                    if self.bridge.web_lookup is not None
+                    else {"mode": self._web_lookup_mode, "enabled": False}
+                ),
                 "decisions": list(self.decisions[-80:]),
                 # what runs next, in exactly the order _dispatch_pending picks (pending pool before
                 # revisit), so the cockpit can show "next up" instead of guessing
@@ -1104,6 +1193,8 @@ class RaceOrchestrator:
             self.start_embedded_bridge()
         try:
             self._wait_until_start()
+            # at race time, not at service start: the gateway may only be opened on the day
+            self._probe_web_lookup()
             ticks = 0
             while not self._stop_event.is_set():
                 if self._past_end_time():
@@ -1123,6 +1214,8 @@ class RaceOrchestrator:
             try:
                 self._shutdown_all(exit_reason)
             finally:
+                if self._web_lookup_thread is not None:
+                    self._web_lookup_thread.join(timeout=90)
                 if self._launch_pool is not None:
                     self._launch_pool.shutdown(wait=False, cancel_futures=True)
                     self._launch_pool = None

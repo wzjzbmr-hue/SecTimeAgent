@@ -1060,6 +1060,167 @@ def forward(route: str, rest: str, request: Request, body: bytes, headers: dict[
     )
 
 
+# --- Module W: server-side web search through the whitelisted provider ----------------------
+# The Worker container has no internet. The bridge asks the proxy to run a server-side search
+# on the provider's own servers (Anthropic protocol, ``web_search`` server tool) and hands the
+# answer + source URLs back. These endpoints inject real provider keys, so they answer only to
+# the bridge: WEB_LOOKUP_INTERNAL_TOKEN must be set and sent as ``X-Internal-Token``.
+# Not configured -> 404; disabled with WEB_LOOKUP_ENABLED=0 -> 503.
+WEB_SEARCH_TOOL = {"type": "web_search_20250305", "name": "web_search", "max_uses": 3}
+WEB_LOOKUP_PROBE_QUESTION = "What is today's date and one current technology news headline? Cite a source."
+_SEARCH_ECHO = re.compile(r"(?i)^\s*search results? for query\b")
+WEB_LOOKUP_STATS: dict[str, Any] = {"calls": 0, "input": 0, "output": 0, "failures": 0}
+
+
+def _web_lookup_disabled() -> bool:
+    return os.environ.get("WEB_LOOKUP_ENABLED", "1").strip().lower() in ("0", "false", "off", "no")
+
+
+def _web_lookup_target() -> RouteTarget | None:
+    """WEB_LOOKUP_ROUTE, else the first configured route that holds a key."""
+    name = os.environ.get("WEB_LOOKUP_ROUTE", "").strip()
+    if name:
+        return ROUTES.get(name)
+    for cand in ROUTES.values():
+        if cand.api_key:
+            return cand
+    return None
+
+
+def _internal_denied(request: Request) -> JSONResponse | None:
+    expected = os.environ.get("WEB_LOOKUP_INTERNAL_TOKEN", "").strip()
+    if not expected:
+        return JSONResponse({"error": "web lookup not configured"}, status_code=404)
+    supplied = request.headers.get("x-internal-token", "").strip()
+    if supplied and hmac.compare_digest(supplied, expected):
+        return None
+    return JSONResponse({"error": "internal token required"}, status_code=401)
+
+
+def _parse_web_search_answer(content: Any) -> tuple[str, list[dict]]:
+    """(final answer, sources) from an Anthropic response that used the web_search server tool:
+    the text after the last search result (before it when that is all there is), minus the
+    gateway's own "Search results for query ..." echo, and the distinct result URLs."""
+    blocks = [b for b in (content or []) if isinstance(b, dict)]
+    last_result = -1
+    sources: list[dict] = []
+    for idx, block in enumerate(blocks):
+        if block.get("type") == "web_search_tool_result":
+            last_result = idx
+            for item in block.get("content") or []:
+                if isinstance(item, dict) and item.get("url"):
+                    sources.append({"url": str(item["url"]), "title": str(item.get("title") or "")[:200]})
+
+    def _texts(cands: list[dict]) -> list[str]:
+        return [
+            text
+            for text in (str(b.get("text") or "").strip() for b in cands if b.get("type") == "text")
+            if text and not _SEARCH_ECHO.match(text)
+        ]
+
+    answer = "\n".join(_texts(blocks[last_result + 1:] if last_result >= 0 else blocks)).strip()
+    if not answer and last_result >= 0:
+        answer = "\n".join(_texts(blocks[:last_result])).strip()
+    seen: set[str] = set()
+    unique = []
+    for s in sources:
+        if s["url"] not in seen:
+            seen.add(s["url"])
+            unique.append(s)
+    return answer, unique
+
+
+def _web_search(question: str, *, max_tokens: int, timeout: float) -> dict[str, Any]:
+    target = _web_lookup_target()
+    if target is None:
+        return {"ok": False, "status": 503, "error": "no provider route with a key for web lookup"}
+    body: dict[str, Any] = {
+        "model": target.model_override or "kimi-k3",
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": question}],
+        "tools": [dict(WEB_SEARCH_TOOL)],
+        # a lookup wants a quick answer, not deep reasoning; dropped if the provider rejects it
+        "output_config": {"effort": "low"},
+    }
+    headers = _inject_auth_headers(
+        {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}, target
+    )
+    started = time.monotonic()
+    try:
+        resp = _http_session().post(
+            f"{target.url.rstrip('/')}/v1/messages", json=body, headers=headers,
+            timeout=(CONNECT_TIMEOUT_SECONDS, timeout),
+        )
+        if resp.status_code == 400 and "output_config" in body:
+            body.pop("output_config")
+            resp = _http_session().post(
+                f"{target.url.rstrip('/')}/v1/messages", json=body, headers=headers,
+                timeout=(CONNECT_TIMEOUT_SECONDS, timeout),
+            )
+    except requests.RequestException as exc:
+        WEB_LOOKUP_STATS["failures"] += 1
+        return {"ok": False, "status": 502, "error": f"provider unreachable: {type(exc).__name__}", "route": target.name}
+    try:
+        data = resp.json()
+    except ValueError:
+        data = {}
+    WEB_LOOKUP_STATS["calls"] += 1
+    usage = (data or {}).get("usage") or {}
+    WEB_LOOKUP_STATS["input"] += int(usage.get("input_tokens") or 0)
+    WEB_LOOKUP_STATS["output"] += int(usage.get("output_tokens") or 0)
+    if resp.status_code != 200:
+        WEB_LOOKUP_STATS["failures"] += 1
+        error = (data or {}).get("error") or {}
+        message = error.get("message") if isinstance(error, dict) else error
+        return {"ok": False, "status": resp.status_code, "error": str(message or resp.text)[:300], "route": target.name}
+    answer, sources = _parse_web_search_answer((data or {}).get("content"))
+    return {
+        "ok": True, "status": 200, "route": target.name, "answer": answer, "sources": sources,
+        "usage": usage, "elapsed_sec": round(time.monotonic() - started, 1),
+        "searched": bool(sources), "stop_reason": (data or {}).get("stop_reason"),
+    }
+
+
+@app.get("/web-lookup-probe")
+def web_lookup_probe(request: Request):
+    """Startup probe: does the gateway in front of us still honour the server-side search?"""
+    denied = _internal_denied(request)
+    if denied is not None:
+        return denied
+    if _web_lookup_disabled():
+        return JSONResponse({"ok": False, "error": "disabled"}, status_code=503)
+    try:
+        res = _web_search(WEB_LOOKUP_PROBE_QUESTION, max_tokens=2500, timeout=60.0)
+    except Exception as exc:  # the probe must never raise into the caller's startup
+        return JSONResponse({"ok": False, "error": f"probe failed: {type(exc).__name__}"}, status_code=503)
+    if not res.get("ok"):
+        return JSONResponse({"ok": False, "error": res.get("error"), "status": res.get("status")}, status_code=503)
+    if not res.get("searched"):
+        return JSONResponse({"ok": False, "error": "gateway accepted the request but no search ran"}, status_code=503)
+    return {"ok": True, "route": res.get("route"), "elapsed_sec": res.get("elapsed_sec")}
+
+
+@app.post("/web-lookup")
+async def web_lookup(request: Request):
+    denied = _internal_denied(request)
+    if denied is not None:
+        return denied
+    if _web_lookup_disabled():
+        return JSONResponse({"ok": False, "error": "disabled"}, status_code=503)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    question = str((body or {}).get("question") or "").strip()[:1000]
+    if not question:
+        return JSONResponse({"ok": False, "error": "question required"}, status_code=400)
+    return await run_in_threadpool(
+        _web_search, question,
+        max_tokens=int(os.environ.get("WEB_LOOKUP_MAX_TOKENS", "4000") or 4000),
+        timeout=float(os.environ.get("WEB_LOOKUP_TIMEOUT", "120") or 120),
+    )
+
+
 @app.api_route("/{route}/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
 async def proxy(route: str, rest: str, request: Request):
     if route not in ROUTES:
@@ -1137,6 +1298,8 @@ def stats(request: Request):
         "total": total,
         "cooling_down": cooling,
         "last_failover": last_fo,
+        # Module W: server-side searches are not tied to a question id, so they are counted apart
+        "web_lookup": dict(WEB_LOOKUP_STATS),
         "log": str(LOG),
     }
 

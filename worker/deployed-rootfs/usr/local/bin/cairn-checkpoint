@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Mid-run checkpoint CLI for Cairn Workers (FGS Phase 2).
+
+Saves a confirmed observation straight into the task graph through the host-side
+race_bridge, so it survives a hard timeout or a cancelled worker:
+  - a *finding*: a foothold, a credential, a vulnerability or an artifact worth keeping
+  - a *fact*: any other confirmed observation
+The graph is then re-read by the next worker, which can continue from there instead of
+repeating the work. Talks ONLY to the bridge with the project's ephemeral token.
+
+Usage:
+  cairn-checkpoint --kind foothold|credential|vuln|artifact "<summary>" [--artifact <path>]
+  cairn-checkpoint --fact "<observation>"
+  printf '%s' "$TEXT" | cairn-checkpoint --kind artifact -     # summary read from stdin
+  cairn-checkpoint --fact -                                   # observation read from stdin
+
+Call it the moment something is confirmed (a working login, a foothold, a credential, a
+crash, a dumped file), not only at the end.
+
+Exit codes: 0 saved (or already recorded: "duplicate": true), 1 rejected/HTTP error,
+2 usage/config error, 3 bridge unreachable (NOT saved; retry shortly).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import urllib.error
+import urllib.request
+
+EXIT_UNREACHABLE = 3
+KINDS = ("foothold", "credential", "vuln", "artifact")
+
+
+class BridgeUnreachable(Exception):
+    pass
+
+
+def _post(url: str, token: str, payload: dict, timeout: float = 20.0) -> tuple[int, dict]:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"X-Project-Token": token, "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode(errors="replace")
+        try:
+            body = json.loads(raw)
+        except Exception:
+            body = {"error": raw}
+        return exc.code, body
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError) as exc:
+        raise BridgeUnreachable(f"{type(exc).__name__}: {getattr(exc, 'reason', exc)}") from exc
+
+
+def _print(body: dict) -> None:
+    print(json.dumps(body, ensure_ascii=False, indent=2))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Save a confirmed observation to the task graph via the race bridge.")
+    ap.add_argument("text", nargs="?", help="the summary / observation, or '-' to read it from stdin")
+    ap.add_argument("--kind", choices=KINDS, help="record a finding of this kind")
+    ap.add_argument("--fact", action="store_true", help="record a plain fact instead of a finding")
+    ap.add_argument("--artifact", default=None, help="container path of a related file (recorded as a pointer)")
+    ap.add_argument("--bridge", default=os.environ.get("CAIRN_BRIDGE_URL", "http://127.0.0.1:8098"))
+    ap.add_argument("--token", default=os.environ.get("CAIRN_PROJECT_TOKEN", ""))
+    args = ap.parse_args()
+
+    token = args.token
+    if not token:
+        _print({"ok": False, "error": "CAIRN_PROJECT_TOKEN is not set"})
+        return 2
+    base = args.bridge.rstrip("/")
+
+    if bool(args.fact) == bool(args.kind):
+        ap.error("choose exactly one of --kind <kind> or --fact")
+    text = args.text
+    if text == "-":
+        text = sys.stdin.read()
+    if not text or not text.strip():
+        ap.error("summary/observation must not be empty (text or '-')")
+    text = text.strip()[:2000]
+    is_fact = bool(args.fact)
+
+    try:
+        if is_fact:
+            status, body = _post(f"{base}/bridge/checkpoint/fact", token, {"description": text})
+        else:
+            status, body = _post(
+                f"{base}/bridge/checkpoint/finding",
+                token,
+                {"kind": args.kind, "summary": text, "artifact_path": args.artifact},
+            )
+    except BridgeUnreachable as exc:
+        _print(
+            {
+                "ok": False,
+                "saved": False,
+                "error": "bridge unreachable",
+                "detail": str(exc),
+                "hint": "NOT saved. Retry shortly; keep the observation until it is saved.",
+            }
+        )
+        return EXIT_UNREACHABLE
+    _print(body)
+    return 0 if status == 200 and body.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

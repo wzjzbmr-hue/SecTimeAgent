@@ -75,8 +75,109 @@ class ProjectSummary(ProjectMeta):
 class ProjectDetail(BaseModel):
     project: ProjectMeta
     facts: list[Fact]
-    intents: list[Intent]
+    # absent on engines without intents (Rabbit / Cairn-Y keeps steps instead): an orchestrator
+    # driving such an engine reads it as "no intents" rather than failing the whole read
+    intents: list[Intent] = Field(default_factory=list)
     hints: list[Hint]
+
+
+# --- Phase 2: findings (first-class state) and sub goals -------------------------------
+
+FINDING_KINDS = ("flag", "foothold", "credential", "vuln", "artifact")
+SUB_GOAL_STATUSES = ("open", "achieved", "dropped")
+
+
+class Finding(BaseModel):
+    id: str
+    kind: str
+    summary: str
+    artifact_path: str | None = None
+    verified: bool = False
+    creator: str
+    created_at: str
+
+
+class SubGoal(BaseModel):
+    id: str
+    title: str
+    status: str = "open"
+    creator: str
+    created_at: str
+    updated_at: str
+
+
+class CreateFindingRequest(BaseModel):
+    kind: str
+    summary: str
+    artifact_path: str | None = None
+    creator: str = "worker"
+    verified: bool = False  # only the host sets this (a flag confirmed by the platform)
+
+    @field_validator("creator")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text[:200]
+
+    @field_validator("kind")
+    @classmethod
+    def validate_kind(cls, value: str) -> str:
+        text = value.strip().lower()
+        if text not in FINDING_KINDS:
+            raise ValueError(f"kind must be one of {', '.join(FINDING_KINDS)}")
+        return text
+
+    @field_validator("summary", "artifact_path")
+    @classmethod
+    def validate_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text[:2000]
+
+
+class CreateFactRequest(BaseModel):
+    description: str
+
+    @field_validator("description")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text[:8000]
+
+
+class CreateSubGoalRequest(BaseModel):
+    title: str
+    creator: str = "reason"
+
+    @field_validator("title")
+    @classmethod
+    def validate_non_empty_text(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text[:300]
+
+
+class UpdateSubGoalRequest(BaseModel):
+    status: Literal["open", "achieved", "dropped"]
+    title: str | None = None
+
+    @field_validator("title")
+    @classmethod
+    def validate_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            raise ValueError("must not be empty")
+        return text[:300]
 
 
 class CreateHintInline(BaseModel):

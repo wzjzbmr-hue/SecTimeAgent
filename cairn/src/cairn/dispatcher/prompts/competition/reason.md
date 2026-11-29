@@ -21,7 +21,7 @@ If Goal is not satisfied and existing open intents already cover the best direct
 {"accepted": true, "data": {}}
 ```
 
-Optional keys, only when warranted: `"priority": <int>` on a proposed intent (higher = more urgent, default 0); `"deprecate_intents": ["i003"]` for open intents that proved to be dead ends (their worker is stopped); `"reprioritize_intents": [{"id": "i004", "priority": 5}]` to re-order open intents.
+Optional keys, only when warranted: `"priority": <int>` on a proposed intent (higher = more urgent, default 0); `"deprecate_intents": ["i003"]` for open intents that proved to be dead ends (their worker is stopped); `"reprioritize_intents": [{"id": "i004", "priority": 5}]` to re-order open intents; `"sub_goals_add": ["<one concrete objective>"]` when the goal should split into stages (e.g. one per remaining flag) and `"sub_goals_update": [{"id": "sg001", "status": "achieved"}]` to reflect progress. Verified findings and open sub goals sit at the top of the graph: build on them, do not repeat them.
 
 ## Competition Reasoning Rules
 - **Multi-Flag Completion Gate (CRITICAL)**: NEVER return `complete` unless facts explicitly confirm `question_complete: true` (`current_user_solved == total_flag_num`). If only `k/n` flags are solved (`k < n`), Goal is NOT satisfied—propose targeted intents to leverage existing footholds (privilege escalation, lateral movement, database/config dump) for the remaining `n - k` flags!

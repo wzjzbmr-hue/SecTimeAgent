@@ -152,6 +152,34 @@ class CairnClient:
             json={"priority": priority},
         )
 
+    # --- Phase 2: findings, mid-run facts, sub goals --------------------------------------
+
+    def create_finding(
+        self, project_id: str, kind: str, summary: str, *, artifact_path: str | None = None, creator: str = "worker"
+    ) -> ApiResult:
+        return self._request_json(
+            "POST",
+            f"/projects/{project_id}/findings",
+            json={"kind": kind, "summary": summary, "artifact_path": artifact_path, "creator": creator},
+        )
+
+    def flag_accepted(self, project_id: str, description: str) -> ApiResult:
+        return self._request_json("POST", f"/projects/{project_id}/findings/flag-accepted", json={"description": description})
+
+    def create_fact(self, project_id: str, description: str) -> ApiResult:
+        return self._request_json("POST", f"/projects/{project_id}/facts", json={"description": description})
+
+    def list_findings(self, project_id: str) -> ApiResult:
+        return self._request_json("GET", f"/projects/{project_id}/findings", json={})
+
+    def create_sub_goal(self, project_id: str, title: str, creator: str = "reason") -> ApiResult:
+        return self._request_json("POST", f"/projects/{project_id}/sub_goals", json={"title": title, "creator": creator})
+
+    def update_sub_goal(self, project_id: str, sub_goal_id: str, status: str) -> ApiResult:
+        return self._request_json(
+            "PATCH", f"/projects/{project_id}/sub_goals/{sub_goal_id}", json={"status": status}
+        )
+
     def create_project(
         self,
         *,
@@ -218,6 +246,11 @@ class CairnClient:
         session = requests.Session()
         if self._admin_token:
             session.headers["Authorization"] = f"Bearer {self._admin_token}"
+        # Engine compatibility (reference runs only): Rabbit / Cairn-Y authenticates machine
+        # clients with this header instead of a Bearer token. Unset everywhere else.
+        internal_token = os.environ.get("CAIRN_CLIENT_INTERNAL_TOKEN", "").strip()
+        if internal_token:
+            session.headers["X-Cairn-Internal-Token"] = internal_token
         adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64, pool_block=False)
         session.mount("http://", adapter)
         session.mount("https://", adapter)

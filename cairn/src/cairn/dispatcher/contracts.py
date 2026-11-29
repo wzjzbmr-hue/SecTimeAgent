@@ -34,7 +34,8 @@ def _is_dict(value: Any) -> bool:
 
 
 # FGS keys a reason may add next to (or instead of) new intents
-REASON_MANAGEMENT_KEYS = {"deprecate_intents", "reprioritize_intents"}
+REASON_MANAGEMENT_KEYS = {"deprecate_intents", "reprioritize_intents", "sub_goals_add", "sub_goals_update"}
+SUB_GOAL_STATUSES = ("open", "achieved", "dropped")
 
 
 def _looks_like_reason_data(payload: dict[str, Any]) -> bool:
@@ -128,8 +129,10 @@ def intent_priority_of(intent_data: dict[str, Any], lo: int = -1000, hi: int = 1
 
 def extract_intent_management(payload: dict[str, Any]) -> dict[str, list]:
     """Optional FGS keys: ``deprecate_intents: ["i003"]`` prunes open intents whose worker is
-    then stopped, ``reprioritize_intents: [{"id": "i004", "priority": 5}]`` re-orders them.
-    Malformed entries are dropped, never fatal; an old-style payload yields nothing."""
+    then stopped, ``reprioritize_intents: [{"id": "i004", "priority": 5}]`` re-orders them,
+    ``sub_goals_add: ["title"]`` (Phase 2) opens sub goals and ``sub_goals_update:
+    [{"id": "sg001", "status": "achieved"}]`` changes them. Malformed entries are dropped,
+    never fatal; an old-style payload yields nothing (the sub-goal keys appear only when used)."""
     accepted, data = _unwrap_wrapped_payload(payload)
     if accepted is False:
         return {"deprecate_intents": [], "reprioritize_intents": []}
@@ -147,6 +150,26 @@ def extract_intent_management(payload: dict[str, Any]) -> dict[str, list]:
             and not isinstance(item["priority"], bool)
         ):
             out["reprioritize_intents"].append({"id": item["id"].strip(), "priority": intent_priority_of(item)})
+    if source.get("sub_goals_add"):
+        titles = []
+        for item in source.get("sub_goals_add") or []:
+            title = item.get("title") if isinstance(item, dict) else item
+            if isinstance(title, str) and title.strip():
+                titles.append(title.strip()[:300])
+        if titles:
+            out["sub_goals_add"] = titles
+    if source.get("sub_goals_update"):
+        updates = []
+        for item in source.get("sub_goals_update") or []:
+            if (
+                isinstance(item, dict)
+                and isinstance(item.get("id"), str)
+                and item["id"].strip()
+                and item.get("status") in SUB_GOAL_STATUSES
+            ):
+                updates.append({"id": item["id"].strip(), "status": item["status"]})
+        if updates:
+            out["sub_goals_update"] = updates
     return out
 
 

@@ -35,6 +35,14 @@ def _load_project_data(conn, project_id: str):
         "SELECT * FROM intents WHERE project_id = ? ORDER BY created_at",
         (project_id,),
     ).fetchall()
+    findings = conn.execute(
+        "SELECT * FROM findings WHERE project_id = ? ORDER BY verified DESC, created_at, id",
+        (project_id,),
+    ).fetchall()
+    sub_goals = conn.execute(
+        "SELECT * FROM sub_goals WHERE project_id = ? ORDER BY created_at, id",
+        (project_id,),
+    ).fetchall()
 
     sources_by_intent = {}
     for i in intents:
@@ -43,12 +51,11 @@ def _load_project_data(conn, project_id: str):
             (i["id"], project_id),
         ).fetchall()
         sources_by_intent[i["id"]] = [r["fact_id"] for r in rows]
-
-    return proj, facts, hints, intents, sources_by_intent
+    return proj, facts, hints, intents, sources_by_intent, findings, sub_goals
 
 
 def _export_yaml(conn, project_id: str) -> str:
-    proj, facts, hints, intents, sources_by_intent = _load_project_data(conn, project_id)
+    proj, facts, hints, intents, sources_by_intent, findings, sub_goals = _load_project_data(conn, project_id)
 
     origin_desc = ""
     goal_desc = ""
@@ -109,11 +116,35 @@ def _export_yaml(conn, project_id: str) -> str:
     if intent_list:
         data["intents"] = intent_list
 
+    # Phase 2: first-class state the reasoner and every worker must see first
+    if findings:
+        data["findings"] = [
+            {
+                "id": f["id"],
+                "kind": f["kind"],
+                "summary": f["summary"],
+                "verified": bool(f["verified"]),
+                "artifact_path": f["artifact_path"],
+                "created_at": format_export_timestamp(f["created_at"]),
+            }
+            for f in findings
+        ]
+    if sub_goals:
+        data["sub_goals"] = [
+            {
+                "id": g["id"],
+                "title": g["title"],
+                "status": g["status"],
+                "updated_at": format_export_timestamp(g["updated_at"]),
+            }
+            for g in sub_goals
+        ]
+
     return yaml.dump(data, allow_unicode=True, default_flow_style=False, sort_keys=False)
 
 
 def _export_timeline(conn, project_id: str) -> str:
-    proj, facts, hints, intents, sources_by_intent = _load_project_data(conn, project_id)
+    proj, facts, hints, intents, sources_by_intent, _findings, _sub_goals = _load_project_data(conn, project_id)
 
     facts_by_id = {f["id"]: f["description"] for f in facts}
 
