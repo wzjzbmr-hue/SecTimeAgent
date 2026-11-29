@@ -25,8 +25,20 @@ class Intent(BaseModel):
     last_heartbeat_at: str | None = None
     created_at: str
     concluded_at: str | None = None
+    # FGS scheduling (optional, default to the pre-FGS behaviour): higher priority is
+    # dispatched first; status is open | concluded | deprecated
+    priority: int = 0
+    status: str = "open"
+    deprecated_reason: str | None = None
 
     model_config = {"populate_by_name": True}
+
+INTENT_PRIORITY_MIN = -1000
+INTENT_PRIORITY_MAX = 1000
+
+
+def clamp_intent_priority(value: int) -> int:
+    return max(INTENT_PRIORITY_MIN, min(INTENT_PRIORITY_MAX, int(value)))
 
 
 class Hint(BaseModel):
@@ -114,6 +126,7 @@ class CreateIntentRequest(BaseModel):
     description: str
     creator: str
     worker: str | None = None
+    priority: int = Field(default=0, ge=INTENT_PRIORITY_MIN, le=INTENT_PRIORITY_MAX)
 
     model_config = {"populate_by_name": True}
 
@@ -137,6 +150,25 @@ class CreateIntentRequest(BaseModel):
                 raise ValueError("fact ids must not be empty")
             cleaned.append(text)
         return cleaned
+
+
+class DeprecateIntentRequest(BaseModel):
+    reason: str | None = None
+    creator: str | None = None
+
+    @field_validator("reason", "creator")
+    @classmethod
+    def validate_non_empty_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        return text[:500]
+
+
+class UpdateIntentPriorityRequest(BaseModel):
+    priority: int = Field(ge=INTENT_PRIORITY_MIN, le=INTENT_PRIORITY_MAX)
 
 
 class HeartbeatRequest(BaseModel):

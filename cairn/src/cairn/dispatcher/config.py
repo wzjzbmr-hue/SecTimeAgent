@@ -187,6 +187,10 @@ class RuntimeConfig(BaseModel):
     # external controller (the race orchestrator's multi-flag gate) time to /reopen a premature
     # completion while the Worker's in-container state (files, shells, sessions) still exists.
     completed_cleanup_grace: int = Field(default=0, ge=0)
+    # FGS scheduling: unclaimed intents are dispatched by priority (higher first, FIFO within a
+    # priority) instead of plain FIFO, and a task running for an intent that got deprecated is
+    # cancelled. Off = the original FIFO behaviour.
+    fgs_scheduling_enabled: bool = False
 
 
 class WorkerConfig(BaseModel):

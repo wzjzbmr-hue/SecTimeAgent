@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+import requests
 
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.race.bridge import RaceBridgeState, create_bridge_app
@@ -71,6 +72,13 @@ class OrchestratorConfig:
     # A state file older than this (by its heartbeat) is ignored on startup, so a rehearsal's
     # state never leaks into the real race.
     state_restore_max_age_sec: float = 3600.0
+    # Per-question token circuit breaker (FGS Phase 1): a run that consumed this many tokens
+    # (input + cache read + output, as counted by the token proxy) since its last NEW flag is
+    # suspended to revisit. 0 = off. Needs token_proxy_url; the proxy's optional telemetry token
+    # is read from PROXY_TELEMETRY_TOKEN.
+    token_proxy_url: str | None = None
+    proxy_telemetry_token: str | None = None
+    max_tokens_without_flag: int = 0
     start_at: str | None = None  # ISO-8601 e.g. 2026-01-01T08:30:00+08:00
     end_at: str | None = None    # ISO-8601 e.g. 2026-01-01T12:30:00+08:00
 
@@ -102,6 +110,10 @@ class TrackedQuestion:
     attempts_runs: int = 0
     solved_at_launch: int = 0
     next_retry_at: float = 0.0
+    # token circuit breaker bookkeeping: cumulative proxy tokens when this run's current
+    # flag-count baseline was taken (None = not read yet), and the flag count at that moment
+    tokens_at_last_flag: int | None = None
+    flags_at_token_baseline: int = 0
 
     def priority_key(self) -> tuple[int, int, float, int, str]:
         # Pure attachment challenges (has_scene=False -> 0) and difficulty=1 run first
@@ -583,6 +595,11 @@ class RaceOrchestrator:
         q.last_stop_reason = None
         q.solved_at_launch = q.current_user_solved
         q.next_retry_at = 0.0
+        # the breaker counts what this run spends on top of what the question already used
+        q.tokens_at_last_flag = (
+            self._proxy_question_tokens().get(q.question_id, 0) if self.config.max_tokens_without_flag > 0 else None
+        )
+        q.flags_at_token_baseline = q.current_user_solved
         q.attempts_runs += 1
         self._record_decision(
             trigger="priority_dispatch",
@@ -681,6 +698,18 @@ class RaceOrchestrator:
                 self._suspend_question(q, reason="project_stopped_externally")
                 continue
 
+            # Token circuit breaker: tokens this run spent since its last new flag.
+            tokens_since_flag = self._tokens_since_last_flag(q)
+            if (
+                tokens_since_flag is not None
+                and self.config.max_tokens_without_flag > 0
+                and tokens_since_flag >= self.config.max_tokens_without_flag
+            ):
+                self._suspend_question(
+                    q, reason=f"token_no_new_flag({tokens_since_flag}/{self.config.max_tokens_without_flag})"
+                )
+                continue
+
             # Check total budget and stale-since-last-flag timeout. The stale timeout only applies once
             # this run has produced a new flag; before that the difficulty budget is the only limit
             # (otherwise a 600s stale timeout silently caps 720s/1080s medium/hard budgets).
@@ -691,6 +720,50 @@ class RaceOrchestrator:
                 self._suspend_question(q, reason=f"budget_exceeded({int(elapsed_total)}s/{q.budget_sec}s)")
             elif found_flag_this_run and elapsed_stale >= self.config.stale_timeout_sec:
                 self._suspend_question(q, reason=f"stale_no_new_flag({int(elapsed_stale)}s)")
+
+    def _proxy_question_tokens(self) -> dict[str, int]:
+        """Cumulative tokens (input + cache read + output) per question from the token proxy's
+        /stats, fetched at most every 2 s. Empty when not configured or unreachable."""
+        if not self.config.token_proxy_url:
+            return {}
+        now = time.monotonic()
+        cached = getattr(self, "_proxy_tokens_cache", None)
+        if cached is not None and now - cached[0] < 2.0:
+            return cached[1]
+        result: dict[str, int] = {}
+        if not getattr(self, "_proxy_tokens_disabled", False):
+            token = (self.config.proxy_telemetry_token or "").strip()
+            headers = {"X-Telemetry-Token": token} if token else {}
+            try:
+                resp = requests.get(f"{self.config.token_proxy_url.rstrip('/')}/stats", headers=headers, timeout=2.0)
+                if resp.status_code == 200:
+                    for qid, row in (resp.json().get("by_qid") or {}).items():
+                        if isinstance(row, dict):
+                            result[str(qid)] = (
+                                int(row.get("input") or 0) + int(row.get("cache_read") or 0) + int(row.get("output") or 0)
+                            )
+                elif resp.status_code == 401:
+                    LOG.warning("token proxy telemetry needs PROXY_TELEMETRY_TOKEN; token circuit breaker disabled")
+                    self._proxy_tokens_disabled = True
+            except Exception as exc:  # the breaker must never take the control loop down
+                LOG.debug("token proxy stats unavailable: %s", exc)
+        self._proxy_tokens_cache = (now, result)
+        return result
+
+    def _tokens_since_last_flag(self, q: TrackedQuestion) -> int | None:
+        """Tokens this run consumed since its last NEW flag; every new flag restarts the count.
+        None while the breaker is off or the proxy has no reading for the question."""
+        if self.config.max_tokens_without_flag <= 0:
+            return None
+        total = self._proxy_question_tokens().get(q.question_id)
+        if total is None:
+            return None
+        if q.current_user_solved > q.flags_at_token_baseline:
+            q.tokens_at_last_flag = total
+            q.flags_at_token_baseline = q.current_user_solved
+        if q.tokens_at_last_flag is None:
+            q.tokens_at_last_flag = total
+        return max(0, total - q.tokens_at_last_flag)
 
     def _finalize_solved(self, q: TrackedQuestion) -> None:
         if q.started_at is not None:

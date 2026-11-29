@@ -1348,6 +1348,8 @@ class MockRacePlatformState:
                                                 "created_at": i.get("created_at"),
                                                 "last_heartbeat_at": i.get("last_heartbeat_at"),
                                                 "concluded_at": i.get("concluded_at"),
+                                                "status": i.get("status") or "open",
+                                                "priority": i.get("priority") or 0,
                                             }
                                             for i in intents[-8:]
                                         ]
@@ -2172,12 +2174,17 @@ class MockRacePlatformState:
             if it.get("concluded_at"):
                 ist = "concluded"
                 concluded_cnt += 1
+            elif it.get("status") == "deprecated":
+                ist = "deprecated"  # pruned on purpose (FGS); no longer waiting or working
             elif it.get("worker"):
                 ist = "working"
                 working_cnt += 1
             else:
                 ist = "unclaimed"
                 unclaimed_cnt += 1
+            priority = it.get("priority")
+            if isinstance(priority, int) and priority and ist in ("working", "unclaimed"):
+                short = f"[P{priority:+d}] {short}"
             src_list = [str(x) for x in (it.get("from") or []) if x]
             to_fid = str(it.get("to") or "") or None
             nodes.append(
@@ -2191,6 +2198,8 @@ class MockRacePlatformState:
                     "creator": it.get("creator"),
                     "from": src_list,
                     "to": to_fid,
+                    "priority": priority if isinstance(priority, int) else 0,
+                    "deprecated_reason": it.get("deprecated_reason"),
                     "created_at": it.get("created_at"),
                     "last_heartbeat_at": it.get("last_heartbeat_at"),
                     "concluded_at": it.get("concluded_at"),

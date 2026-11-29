@@ -12,8 +12,11 @@ ExecStartPre=-/usr/bin/docker rm -f cairn-ubuntu-race
 ExecStartPre=/usr/bin/docker compose -f compose.ubuntu.yaml -f compose.build.yaml up -d --wait server proxy dispatcher
 ExecStart=/usr/bin/docker compose -f compose.ubuntu.yaml -f compose.build.yaml run --rm --no-deps --name cairn-ubuntu-race \
   -e RACE_BASE_URL -e RACE_AGENT_TOKEN -e CAIRN_ADMIN_TOKEN -e RACE_START_AT -e RACE_END_AT \
+  -e PROXY_TELEMETRY_TOKEN -e RACE_MAX_TOKENS_WITHOUT_FLAG \
   -v /tmp/cairn-attachments:/tmp/cairn-attachments \
-  server /cairn/.venv/bin/cairn race --cairn-url http://127.0.0.1:8000 --max-scenes 2 --max-attachments 2 --state-file /workspace/runtime/race-orchestrator-state.json
+  server /cairn/.venv/bin/cairn race --cairn-url http://127.0.0.1:8000 --max-scenes 2 --max-attachments 2 --state-file /workspace/runtime/race-orchestrator-state.json --token-proxy-url http://127.0.0.1:8100
+# Per-question token breaker: set RACE_MAX_TOKENS_WITHOUT_FLAG in config/race.env (unset = off).
+# PROXY_TELEMETRY_TOKEN must match the proxy's (from .env) when the proxy requires one.
 # Graceful stop: SIGTERM makes the orchestrator stop all running projects and scenes before exiting.
 # A scene start in progress can block for up to 120s, so allow enough time before SIGKILL.
 ExecStop=/usr/bin/docker stop --time 170 cairn-ubuntu-race

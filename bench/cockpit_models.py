@@ -391,8 +391,10 @@ def compute_four_states(
     if cairn_q:
         reason_info = cairn_q.get("reason")
         intents = cairn_q.get("active_intents") or []
-        open_working = [i for i in intents if not i.get("concluded_at") and i.get("worker")]
-        open_unclaimed = [i for i in intents if not i.get("concluded_at") and not i.get("worker")]
+        # a deprecated intent was pruned on purpose (FGS): it is neither waiting nor working
+        live = [i for i in intents if i.get("status") != "deprecated"]
+        open_working = [i for i in live if not i.get("concluded_at") and i.get("worker")]
+        open_unclaimed = [i for i in live if not i.get("concluded_at") and not i.get("worker")]
 
         if reason_info and reason_info.get("worker"):
             worker_id = reason_info.get("worker")

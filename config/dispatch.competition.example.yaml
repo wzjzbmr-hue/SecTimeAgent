@@ -26,6 +26,9 @@ runtime:
   # 项目进入 completed 后保留容器 180s 再归档删除：给 race 总控的多 Flag 门禁留出 /reopen 时间，
   # 避免过早 complete 后容器内的文件、会话与立足点被删除。
   completed_cleanup_grace: 180
+  # FGS 调度（Phase 1）：未认领的 Intent 按 priority 从高到低派发（同优先级先进先出）；被 reason 废弃
+  # 的 Intent 若还在执行会立即取消并释放 worker 槽位。通过固定题集 A/B 门禁后再改为 true；false = 原来的 FIFO。
+  fgs_scheduling_enabled: false
 
 tasks:
   bootstrap:

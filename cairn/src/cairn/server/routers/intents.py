@@ -1,17 +1,20 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from cairn.server.db import get_conn
 from cairn.server.models import (
     ConcludeRequest,
     ConcludeResponse,
     CreateIntentRequest,
+    DeprecateIntentRequest,
     Fact,
     HeartbeatRequest,
     Intent,
+    UpdateIntentPriorityRequest,
 )
 from cairn.server.services import (
     check_project_active,
     get_claimable_open_intent_or_404,
+    get_intent_or_404,
     get_releasable_open_intent_or_404,
     intent_to_model,
     next_fact_id,
@@ -41,7 +44,7 @@ def create_intent(project_id: str, body: CreateIntentRequest):
         iid = next_intent_id(conn, project_id)
         claimed = body.worker is not None
         conn.execute(
-            "INSERT INTO intents (id, project_id, to_fact_id, description, creator, worker, last_heartbeat_at, created_at, concluded_at) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL)",
+            "INSERT INTO intents (id, project_id, to_fact_id, description, creator, worker, last_heartbeat_at, created_at, concluded_at, priority, status) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, NULL, ?, 'open')",
             (
                 iid,
                 project_id,
@@ -50,6 +53,7 @@ def create_intent(project_id: str, body: CreateIntentRequest):
                 body.worker,
                 now if claimed else None,
                 now,
+                body.priority,
             ),
         )
         for fid in body.from_:
@@ -68,6 +72,8 @@ def create_intent(project_id: str, body: CreateIntentRequest):
             last_heartbeat_at=now if claimed else None,
             created_at=now,
             concluded_at=None,
+            priority=body.priority,
+            status="open",
         )
 
 
@@ -122,7 +128,7 @@ def release(project_id: str, intent_id: str, body: HeartbeatRequest):
 def conclude(project_id: str, intent_id: str, body: ConcludeRequest):
     with get_conn() as conn:
         check_project_active(conn, project_id)
-        get_claimable_open_intent_or_404(conn, project_id, intent_id, body.worker)
+        get_claimable_open_intent_or_404(conn, project_id, intent_id, body.worker, allow_deprecated=True)
 
         now = utcnow()
         fid = next_fact_id(conn, project_id)
@@ -132,7 +138,7 @@ def conclude(project_id: str, intent_id: str, body: ConcludeRequest):
             (fid, project_id, body.description),
         )
         conn.execute(
-            "UPDATE intents SET to_fact_id = ?, worker = ?, last_heartbeat_at = ?, concluded_at = ? WHERE id = ? AND project_id = ?",
+            "UPDATE intents SET to_fact_id = ?, worker = ?, last_heartbeat_at = ?, concluded_at = ?, status = 'concluded' WHERE id = ? AND project_id = ?",
             (fid, body.worker, now, now, intent_id, project_id),
         )
 
@@ -145,3 +151,49 @@ def conclude(project_id: str, intent_id: str, body: ConcludeRequest):
             fact=Fact(id=fid, description=body.description),
             intent=intent_to_model(conn, updated, project_id),
         )
+
+
+@router.post(
+    "/projects/{project_id}/intents/{intent_id}/deprecate",
+    response_model=Intent,
+)
+def deprecate(project_id: str, intent_id: str, body: DeprecateIntentRequest | None = None):
+    """Prune an open intent (FGS): it can no longer be claimed, its worker claim is released
+    and the dispatcher cancels a task still running for it. Idempotent."""
+    body = body or DeprecateIntentRequest()
+    with get_conn() as conn:
+        row = get_intent_or_404(conn, project_id, intent_id)
+        if row["to_fact_id"] is not None:
+            raise HTTPException(409, "Intent already concluded")
+        if row["status"] != "deprecated":
+            conn.execute(
+                "UPDATE intents SET status = 'deprecated', deprecated_reason = ?, worker = NULL WHERE id = ? AND project_id = ?",
+                (body.reason, intent_id, project_id),
+            )
+        updated = conn.execute(
+            "SELECT * FROM intents WHERE id = ? AND project_id = ?",
+            (intent_id, project_id),
+        ).fetchone()
+        return intent_to_model(conn, updated, project_id)
+
+
+@router.patch(
+    "/projects/{project_id}/intents/{intent_id}/priority",
+    response_model=Intent,
+)
+def update_priority(project_id: str, intent_id: str, body: UpdateIntentPriorityRequest):
+    """Re-order an open intent (FGS): higher priority is dispatched first."""
+    with get_conn() as conn:
+        check_project_active(conn, project_id)
+        row = get_intent_or_404(conn, project_id, intent_id)
+        if row["to_fact_id"] is not None:
+            raise HTTPException(409, "Intent already concluded")
+        conn.execute(
+            "UPDATE intents SET priority = ? WHERE id = ? AND project_id = ?",
+            (body.priority, intent_id, project_id),
+        )
+        updated = conn.execute(
+            "SELECT * FROM intents WHERE id = ? AND project_id = ?",
+            (intent_id, project_id),
+        ).fetchone()
+        return intent_to_model(conn, updated, project_id)

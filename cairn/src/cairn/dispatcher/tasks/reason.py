@@ -4,7 +4,13 @@ import logging
 import time
 
 from cairn.dispatcher.config import DispatchConfig, WorkerConfig
-from cairn.dispatcher.contracts import parse_json_output, validate_reason_payload
+from cairn.dispatcher.contracts import (
+    extract_intent_management,
+    intent_priority_of,
+    is_open_intent,
+    parse_json_output,
+    validate_reason_payload,
+)
 from cairn.dispatcher.prompting import (
     format_fact_ids,
     format_open_intents,
@@ -28,6 +34,38 @@ from cairn.dispatcher.workers.registry import get_driver
 from cairn.server.models import ProjectDetail
 
 LOG = logging.getLogger(__name__)
+
+
+def apply_intent_management(
+    client: CairnClient, project_id: str, worker_name: str, management: dict[str, list]
+) -> dict[str, int]:
+    """FGS pruning / re-ordering asked for by the reason: deprecated intents, reprioritized
+    intents. Each call is best effort (403 = project went inactive, 404/409 = stale view)."""
+    applied = {"deprecated": 0, "reprioritized": 0}
+    for item in management.get("reprioritize_intents") or []:
+        response = client.update_intent_priority(project_id, item["id"], item["priority"])
+        if response.ok:
+            applied["reprioritized"] += 1
+        elif response.status_code != 409:
+            LOG.info(
+                "reason reprioritize skipped project=%s intent=%s status=%s",
+                project_id,
+                item["id"],
+                response.status_code,
+            )
+    for intent_id in management.get("deprecate_intents") or []:
+        response = client.deprecate_intent(project_id, intent_id, reason="deprecated by reason", creator=worker_name)
+        if response.ok:
+            applied["deprecated"] += 1
+            LOG.info("[FGS] reason deprecated intent project=%s intent=%s", project_id, intent_id)
+        elif response.status_code != 409:
+            LOG.info(
+                "reason deprecate skipped project=%s intent=%s status=%s",
+                project_id,
+                intent_id,
+                response.status_code,
+            )
+    return applied
 
 
 def run_reason_task(
@@ -86,9 +124,10 @@ def run_reason_task(
                 "from": intent.from_,
                 "description": intent.description,
                 "worker": intent.worker,
+                "priority": intent.priority,
             }
             for intent in project.intents
-            if intent.to is None
+            if is_open_intent(intent)
         ]
         allowed_fact_ids = [fact.id for fact in project.facts if fact.id != "goal"]
         LOG.debug(
@@ -224,10 +263,20 @@ def run_reason_task(
                 total_ms,
             )
             return "success"
+        management = extract_intent_management(payload)
+        applied = apply_intent_management(client, project.project.id, worker.name, management)
         if kind == "intents":
             created = 0
             for intent_data in data:
-                response = client.create_intent(project.project.id, intent_data["from"], intent_data["description"], worker.name)
+                priority = intent_priority_of(intent_data)
+                if priority:
+                    response = client.create_intent(
+                        project.project.id, intent_data["from"], intent_data["description"], worker.name, priority=priority
+                    )
+                else:  # the pre-FGS call shape: unchanged for every existing client / test double
+                    response = client.create_intent(
+                        project.project.id, intent_data["from"], intent_data["description"], worker.name
+                    )
                 if response.status_code == 403:
                     LOG.info("project became inactive during reason intent create project=%s worker=%s created=%s", project.project.id, worker.name, created)
                     return "success"
@@ -245,18 +294,20 @@ def run_reason_task(
                     continue
                 created += 1
                 LOG.info(
-                    "reason created intent project=%s worker=%s from=%s description=%s",
+                    "reason created intent project=%s worker=%s from=%s priority=%s description=%s",
                     project.project.id,
                     worker.name,
                     intent_data["from"],
+                    priority,
                     intent_data["description"],
                 )
             LOG.info(
-                "reason finished project=%s worker=%s created_intents=%s/%s execute_ms=%s total_ms=%s",
+                "reason finished project=%s worker=%s created_intents=%s/%s management=%s execute_ms=%s total_ms=%s",
                 project.project.id,
                 worker.name,
                 created,
                 len(data),
+                applied,
                 execute_ms,
                 total_ms,
             )
@@ -272,9 +323,10 @@ def run_reason_task(
                 return "failed"
             return "success"
         LOG.info(
-            "reason finished without graph change project=%s worker=%s execute_ms=%s total_ms=%s",
+            "reason finished without new intents project=%s worker=%s management=%s execute_ms=%s total_ms=%s",
             project.project.id,
             worker.name,
+            applied,
             execute_ms,
             total_ms,
         )

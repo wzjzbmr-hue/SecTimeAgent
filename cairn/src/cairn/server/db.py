@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS intents (
     last_heartbeat_at TEXT,
     created_at TEXT NOT NULL,
     concluded_at TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'open',
+    deprecated_reason TEXT,
     PRIMARY KEY (id, project_id)
 );
 
@@ -92,6 +95,7 @@ def configure(path: Path) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(SCHEMA)
         _ensure_project_columns(conn)
+        _ensure_intent_columns(conn)
 
 
 def _ensure_project_columns(conn: sqlite3.Connection) -> None:
@@ -102,6 +106,19 @@ def _ensure_project_columns(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE projects SET bootstrap_enabled = CASE WHEN bootstrap_mode = 'disabled' THEN 0 ELSE 1 END"
             )
+
+
+def _ensure_intent_columns(conn: sqlite3.Connection) -> None:
+    """FGS scheduling columns (priority, status, deprecated_reason) added to an existing
+    database in place; rows keep their meaning (concluded rows become status='concluded')."""
+    columns = {row["name"] for row in conn.execute("PRAGMA table_info(intents)")}
+    if "priority" not in columns:
+        conn.execute("ALTER TABLE intents ADD COLUMN priority INTEGER NOT NULL DEFAULT 0")
+    if "status" not in columns:
+        conn.execute("ALTER TABLE intents ADD COLUMN status TEXT NOT NULL DEFAULT 'open'")
+    if "deprecated_reason" not in columns:
+        conn.execute("ALTER TABLE intents ADD COLUMN deprecated_reason TEXT")
+    conn.execute("UPDATE intents SET status = 'concluded' WHERE concluded_at IS NOT NULL AND status != 'concluded'")
 
 
 @contextmanager

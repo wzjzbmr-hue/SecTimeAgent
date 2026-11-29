@@ -21,6 +21,8 @@ If Goal is not satisfied and existing open intents already cover the best direct
 {"accepted": true, "data": {}}
 ```
 
+Optional keys, only when warranted: `"priority": <int>` on a proposed intent (higher = more urgent, default 0); `"deprecate_intents": ["i003"]` for open intents that proved to be dead ends (their worker is stopped); `"reprioritize_intents": [{"id": "i004", "priority": 5}]` to re-order open intents.
+
 ## Competition Reasoning Rules
 - **Multi-Flag Completion Gate (CRITICAL)**: NEVER return `complete` unless facts explicitly confirm `question_complete: true` (`current_user_solved == total_flag_num`). If only `k/n` flags are solved (`k < n`), Goal is NOT satisfied—propose targeted intents to leverage existing footholds (privilege escalation, lateral movement, database/config dump) for the remaining `n - k` flags!
 - **Fact Hygiene & Course Correction**: Treat `[HYPOTHESIS]` notes skeptically. If a previous intent failed due to `[CIRCUIT_BREAKER]`, protocol framing errors, or repeated timeouts without baseline verification, do NOT repeat the same broken approach—propose an intent that uses installed deterministic tools (`ics_client.py`, `pcap_summary.py`, `hashpath.py`, `poc_catalog.py`) or pivots to a different attack vector.

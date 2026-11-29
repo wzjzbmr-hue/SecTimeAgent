@@ -81,7 +81,19 @@ def _export_yaml(conn, project_id: str) -> str:
 
     intent_list = []
     for i in intents:
+        if i["status"] == "deprecated":
+            # pruned on purpose: keep a one-line trace so the graph does not fill with dead ends
+            intent_list.append(
+                {
+                    "id": i["id"],
+                    "status": "deprecated",
+                    "description": (i["description"] or "")[:160],
+                    "deprecated_reason": i["deprecated_reason"],
+                }
+            )
+            continue
         entry: dict = {
+            "id": i["id"],
             "from": sources_by_intent.get(i["id"], []),
             "to": i["to_fact_id"],
             "description": i["description"],
@@ -90,6 +102,8 @@ def _export_yaml(conn, project_id: str) -> str:
             "created_at": format_export_timestamp(i["created_at"]),
             "concluded_at": format_export_timestamp(i["concluded_at"]),
         }
+        if i["priority"]:
+            entry["priority"] = i["priority"]
         intent_list.append(entry)
 
     if intent_list:

@@ -123,11 +123,33 @@ class CairnClient:
             json={"from": from_ids, "description": description, "worker": worker},
         )
 
-    def create_intent(self, project_id: str, from_ids: list[str], description: str, creator: str) -> ApiResult:
+    def create_intent(
+        self, project_id: str, from_ids: list[str], description: str, creator: str, *, priority: int = 0
+    ) -> ApiResult:
         return self._request_json(
             "POST",
             f"/projects/{project_id}/intents",
-            json={"from": from_ids, "description": description, "creator": creator, "worker": None},
+            {
+                "from": from_ids,
+                "description": description,
+                "creator": creator,
+                "worker": None,
+                "priority": priority,
+            },
+        )
+
+    def deprecate_intent(self, project_id: str, intent_id: str, reason: str | None = None, creator: str | None = None) -> ApiResult:
+        return self._request_json(
+            "POST",
+            f"/projects/{project_id}/intents/{intent_id}/deprecate",
+            json={"reason": reason, "creator": creator},
+        )
+
+    def update_intent_priority(self, project_id: str, intent_id: str, priority: int) -> ApiResult:
+        return self._request_json(
+            "PATCH",
+            f"/projects/{project_id}/intents/{intent_id}/priority",
+            json={"priority": priority},
         )
 
     def create_project(

@@ -110,12 +110,16 @@ def get_intent_or_404(
 
 
 def get_claimable_open_intent_or_404(
-    conn: sqlite3.Connection, project_id: str, intent_id: str, worker: str
+    conn: sqlite3.Connection, project_id: str, intent_id: str, worker: str, *, allow_deprecated: bool = False
 ) -> sqlite3.Row:
     expire_workers(conn, project_id)
     row = get_intent_or_404(conn, project_id, intent_id)
     if row["to_fact_id"] is not None:
         raise HTTPException(409, "Intent already concluded")
+    # a deprecated intent is pruned: nobody may claim or keep it alive. Concluding one is still
+    # allowed (a worker that finished just before the pruning hands in its fact).
+    if row["status"] == "deprecated" and not allow_deprecated:
+        raise HTTPException(409, "Intent deprecated")
     if row["worker"] is not None and row["worker"] != worker:
         raise HTTPException(409, f"Intent is currently claimed by {row['worker']}")
     return row
@@ -162,6 +166,9 @@ def intent_to_model(conn: sqlite3.Connection, row: sqlite3.Row, project_id: str)
         last_heartbeat_at=row["last_heartbeat_at"],
         created_at=row["created_at"],
         concluded_at=row["concluded_at"],
+        priority=row["priority"] if "priority" in row.keys() else 0,
+        status=row["status"] if "status" in row.keys() else "open",
+        deprecated_reason=row["deprecated_reason"] if "deprecated_reason" in row.keys() else None,
     )
 
 

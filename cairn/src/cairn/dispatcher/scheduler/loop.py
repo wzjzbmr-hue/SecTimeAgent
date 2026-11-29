@@ -11,6 +11,7 @@ from pathlib import Path
 import requests
 
 from cairn.dispatcher.config import DispatchConfig, LocalConfig, WorkerConfig
+from cairn.dispatcher.contracts import is_open_intent
 from cairn.dispatcher.models import ReasonCheckpoint, RunningTask
 from cairn.dispatcher.protocol.client import CairnClient
 from cairn.dispatcher.runtime.cancellation import TaskCancellation
@@ -28,6 +29,13 @@ LOG = logging.getLogger(__name__)
 UNHEALTHY_RETRY_AFTER_SECONDS = 5
 REJECTED_RETRY_AFTER_SECONDS = 5
 BOOTSTRAP_INTENT_DESCRIPTION = "bootstrap"
+
+
+def intent_dispatch_key(intent: Intent, fgs_enabled: bool) -> tuple:
+    """FGS scheduling: higher priority first, FIFO within a priority. Off: plain FIFO."""
+    if fgs_enabled:
+        return (-intent.priority, intent.created_at, intent.id)
+    return (intent.created_at, intent.id)
 BOOTSTRAP_INTENT_CREATOR = "dispatcher.bootstrap"
 
 
@@ -97,6 +105,7 @@ class DispatcherLoop:
                     self._refresh_runtime_projects(summaries)
                     self._enforce_project_budgets(summaries)
                     self._cancel_inactive_tasks(summaries)
+                    self._cancel_deprecated_tasks()
                     self._queue_container_cleanups(summaries)
                     self._cleanup_orphan_containers(summaries)
                     self._dispatch_available(summaries)
@@ -315,10 +324,11 @@ class DispatcherLoop:
         running_intent_ids = self._project_running_explore_intents(summary.id)
         backoff_until = getattr(self, "intent_backoff_until", {})
         now = time.time()
+        fgs_enabled = self._fgs_enabled()
         unclaimed_intents = [
             intent
             for intent in project.intents
-            if intent.to is None
+            if is_open_intent(intent)
             and intent.worker is None
             and intent.id not in running_intent_ids
             and not self._is_bootstrap_intent(intent)
@@ -333,10 +343,22 @@ class DispatcherLoop:
                 sorted(running_intent_ids),
             )
         if unclaimed_intents:
-            # FIFO: dispatch oldest unclaimed intent first
-            oldest = min(unclaimed_intents, key=lambda i: i.created_at)
+            if fgs_enabled:
+                nxt = min(unclaimed_intents, key=lambda i: intent_dispatch_key(i, True))
+                self._log_changed(
+                    f"{skip_scope}:explore_pick",
+                    logging.DEBUG,
+                    "explore pick project=%s intent=%s priority=%s candidates=%s",
+                    summary.id,
+                    nxt.id,
+                    nxt.priority,
+                    [i.id for i in unclaimed_intents],
+                )
+            else:
+                # FIFO: dispatch oldest unclaimed intent first
+                nxt = min(unclaimed_intents, key=lambda i: intent_dispatch_key(i, False))
             export_yaml = self.client.export_project(summary.id)
-            return self._dispatch_explore(project, export_yaml, oldest)
+            return self._dispatch_explore(project, export_yaml, nxt)
         if project.project.reason is not None:
             self._log_changed(
                 f"{skip_scope}:reason_claimed",
@@ -663,7 +685,40 @@ class DispatcherLoop:
         return len(self.runtime_project_ids & active_ids)
 
     def _project_open_intent_count(self, project: ProjectDetail) -> int:
-        return sum(1 for intent in project.intents if intent.to is None)
+        return sum(1 for intent in project.intents if is_open_intent(intent))
+
+    def _fgs_enabled(self) -> bool:
+        return bool(getattr(getattr(getattr(self, "config", None), "runtime", None), "fgs_scheduling_enabled", False))
+
+    def _cancel_deprecated_tasks(self) -> None:
+        """FGS pruning: a task still running for an intent that has been deprecated is cancelled
+        right away, freeing its worker slot. Checked every tick, so the preemption lands within
+        2 x runtime.interval of the deprecate."""
+        if not self._fgs_enabled():
+            return
+        explore_tasks: dict[str, list[RunningTask]] = {}
+        for task in self.futures.values():
+            if task.task_type == "explore" and task.intent_id is not None:
+                explore_tasks.setdefault(task.project_id, []).append(task)
+        if not explore_tasks:
+            return
+        for project_id, tasks in explore_tasks.items():
+            try:
+                project = self.client.get_project(project_id)
+            except requests.RequestException as exc:
+                LOG.warning("deprecate check failed project=%s error=%s", project_id, exc)
+                continue
+            if project.project.status != "active":
+                continue  # _cancel_inactive_tasks owns stopped/deleted projects
+            deprecated = {intent.id for intent in project.intents if intent.status == "deprecated"}
+            for task in tasks:
+                if task.intent_id in deprecated and task.cancellation.cancel("intent_deprecated"):
+                    LOG.warning(
+                        "[FGS] cancelling task for deprecated intent project=%s intent=%s worker=%s",
+                        project_id,
+                        task.intent_id,
+                        task.worker_name,
+                    )
 
     def _is_bootstrap_intent(self, intent: Intent) -> bool:
         return (

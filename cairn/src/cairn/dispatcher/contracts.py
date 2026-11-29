@@ -1,8 +1,16 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from cairn.dispatcher.output_parser import extract_json_object
+
+if TYPE_CHECKING:  # import-free at run time: scheduler.loop and tasks.reason both import this module
+    from cairn.server.models import Intent
+
+
+def is_open_intent(intent: "Intent") -> bool:
+    """Open = neither concluded nor deprecated (a deprecated intent was pruned on purpose)."""
+    return intent.to is None and intent.status != "deprecated"
 
 
 def parse_json_output(stdout: str) -> dict[str, Any]:
@@ -25,16 +33,24 @@ def _is_dict(value: Any) -> bool:
     return isinstance(value, dict)
 
 
+# FGS keys a reason may add next to (or instead of) new intents
+REASON_MANAGEMENT_KEYS = {"deprecate_intents", "reprioritize_intents"}
+
+
 def _looks_like_reason_data(payload: dict[str, Any]) -> bool:
     if not isinstance(payload, dict):
         return False
     keys = set(payload)
-    if keys == {"complete"}:
+    has_management = bool(keys & REASON_MANAGEMENT_KEYS)
+    core = keys - REASON_MANAGEMENT_KEYS
+    if not core:
+        return has_management
+    if core == {"complete"}:
         complete = payload["complete"]
         return isinstance(complete, dict) and "from" in complete and "description" in complete
-    if keys == {"intents"}:
+    if core == {"intents"}:
         return isinstance(payload["intents"], list)
-    if keys == {"intent"}:
+    if core == {"intent"}:
         intent = payload["intent"]
         return isinstance(intent, dict) and "from" in intent and "description" in intent
     return False
@@ -99,6 +115,39 @@ def validate_reason_payload(
     if open_intents_empty:
         raise ValueError("intents is required when open_intents is empty")
     return "noop", None
+
+
+def intent_priority_of(intent_data: dict[str, Any], lo: int = -1000, hi: int = 1000) -> int:
+    """Optional ``priority`` on a proposed intent (higher = more urgent). Anything that is not
+    an integer - including the key being absent, as in every pre-FGS payload - means 0."""
+    value = intent_data.get("priority")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return max(lo, min(hi, value))
+
+
+def extract_intent_management(payload: dict[str, Any]) -> dict[str, list]:
+    """Optional FGS keys: ``deprecate_intents: ["i003"]`` prunes open intents whose worker is
+    then stopped, ``reprioritize_intents: [{"id": "i004", "priority": 5}]`` re-orders them.
+    Malformed entries are dropped, never fatal; an old-style payload yields nothing."""
+    accepted, data = _unwrap_wrapped_payload(payload)
+    if accepted is False:
+        return {"deprecate_intents": [], "reprioritize_intents": []}
+    source = data if isinstance(data, dict) else (payload if isinstance(payload, dict) else {})
+    out: dict[str, list] = {"deprecate_intents": [], "reprioritize_intents": []}
+    for item in source.get("deprecate_intents") or []:
+        if isinstance(item, str) and item.strip():
+            out["deprecate_intents"].append(item.strip())
+    for item in source.get("reprioritize_intents") or []:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("id"), str)
+            and item["id"].strip()
+            and isinstance(item.get("priority"), int)
+            and not isinstance(item["priority"], bool)
+        ):
+            out["reprioritize_intents"].append({"id": item["id"].strip(), "priority": intent_priority_of(item)})
+    return out
 
 
 def validate_bootstrap_execute_payload(payload: dict[str, Any]) -> tuple[str, dict[str, str] | None]:

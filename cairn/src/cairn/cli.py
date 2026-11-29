@@ -109,6 +109,8 @@ def dispatch(config_path: Path, once: bool, startup_healthcheck_only: bool, log_
 @click.option("--extra-budget-per-flag", envvar="RACE_EXTRA_BUDGET_PER_FLAG", default=360, type=int, show_default=True, help="Extra budget (s) for each flag beyond the first")
 @click.option("--stale-timeout", envvar="RACE_STALE_TIMEOUT", default=600, type=int, show_default=True, help="Suspend a run this long (s) after its last new flag")
 @click.option("--scene-cap-cooldown", envvar="RACE_SCENE_CAP_COOLDOWN", default=60.0, type=float, show_default=True, help="Pause new scene launches this long (s) after AD-162006")
+@click.option("--token-proxy-url", envvar="RACE_TOKEN_PROXY_URL", default=None, help="token_proxy base URL for the per-question token breaker (e.g. http://127.0.0.1:8100)")
+@click.option("--max-tokens-without-flag", envvar="RACE_MAX_TOKENS_WITHOUT_FLAG", default=0, type=int, show_default=True, help="Suspend a run after this many tokens without a new flag (0 = off)")
 @click.option("--log-level", default="INFO", show_default=True)
 def race(
     race_base_url: str,
@@ -129,6 +131,8 @@ def race(
     extra_budget_per_flag: int,
     stale_timeout: int,
     scene_cap_cooldown: float,
+    token_proxy_url: str | None,
+    max_tokens_without_flag: int,
     log_level: str,
 ):
     """Run the official AI-Race master orchestrator and zero-leak submission bridge."""
@@ -154,5 +158,8 @@ def race(
         extra_budget_per_flag_sec=extra_budget_per_flag,
         stale_timeout_sec=stale_timeout,
         scene_cap_cooldown_sec=scene_cap_cooldown,
+        token_proxy_url=token_proxy_url,
+        proxy_telemetry_token=os.environ.get("PROXY_TELEMETRY_TOKEN", "").strip() or None,
+        max_tokens_without_flag=max(0, max_tokens_without_flag),
     )
     RaceOrchestrator(cfg).run()
