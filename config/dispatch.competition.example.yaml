@@ -53,6 +53,11 @@ container:
 
 common_env:
   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+  # 推理强度：max 档（Kimi K3 始终推理、不接受 thinking 参数，强度走 reasoning_effort；
+  # Claude Code 把该项发为 output_config.effort）。实测约 65~72 token/秒，难题上单轮思考可达数分钟
+  CLAUDE_CODE_EFFORT_LEVEL: max
+  # [1m] 模型配套：上下文到 100 万 token 才自动压缩（Kimi 官方 Claude Code 指南）
+  CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1000000'
 
 workers:
   - name: primary_domestic
@@ -67,6 +72,8 @@ workers:
       # 仅指向宿主机 token_proxy 的 /kimi 入口，真实网关 URL 和 API Key 由宿主机托管，
       # 触发限流/欠费/故障时自动按 Kimi -> TokenPlan(GLM-5.3/Qwen4-Max) -> AliDashScope -> GLM-Coding 无缝降级
       ANTHROPIC_BASE_URL: http://127.0.0.1:8100/kimi
-      ANTHROPIC_MODEL: kimi-k3.1-pro-highspeed
+      # [1m] 是 Claude Code 侧的“按 100 万上下文对待”标记，发请求前会被去掉；
+      # 接口侧的真实模型名写在 proxy 配置 kimi 路由的 model_override（kimi-k3，字面 kimi-k3[1m] 会 404）
+      ANTHROPIC_MODEL: kimi-k3[1m]
       ANTHROPIC_AUTH_TOKEN: proxy-managed-placeholder
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'

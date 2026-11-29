@@ -22,7 +22,8 @@
   - **Worker 侧纵深防御**：Worker 与宿主机共享网络栈，因此 `token_proxy` 默认仅监听 `127.0.0.1`，可选 `PROXY_TELEMETRY_TOKEN` 保护 `/stats`、`/tools`、`/llm-logs`；提交桥 `/bridge/health` 未带管理 Token 时只返回绑定数量。更强的网络隔离（独立 bridge 网络 + iptables 白名单）需结合现场网络规划自行配置，默认未启用。
 - **国产模型多厂商自动故障转移 (`bench/token_proxy.py`)**
   - 遇 `401 / 402 / 403 / 429(code=1113|1310) / 5xx` 自动冷却 120s 并无缝切换备选国产官方白名单网关与模型（支持 `model_override` 重写）：
-    `Kimi (kimi-k3.1-pro-highspeed / kimi-k2.7-code-highspeed)` -> `阿里云 TokenPlan (glm-5.3 / qwen4-max)` -> `阿里云 DashScope 保底 (glm-5.3 / qwen4-max / kimi-k3.1-pro)` -> `智谱 GLM Coding Plan`。
+    `Kimi (kimi-k3 / kimi-k2.7-code-highspeed)` -> `阿里云 TokenPlan (glm-5.3 / qwen4-max)` -> `阿里云 DashScope 保底 (glm-5.3 / qwen4-max / kimi-k3.1-pro)` -> `智谱 GLM Coding Plan`。
+  - 主力模型按 `kimi-k3[1m]` + 思考强度 `max` 配置（`common_env` 的 `CLAUDE_CODE_EFFORT_LEVEL` 与 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`）：`[1m]` 是 Claude Code 侧的 100 万上下文标记，发请求前会被去掉，所以代理路由的 `model_override` 写真实接口名 `kimi-k3`。
 - **50 GB 赛场主机运行时加固**
   - 单 Worker 容器启用 `--init`（防僵尸进程）、`mem_limit` / `cpu_limit` / `pids_limit` 硬限、`stdout_max_bytes` 尾部截断防 OOM、进程组级联强杀（`-PGID` + `pkill -P`）。
   - `completed_action: remove` 在项目 `completed` 与 `stopped` 时均自动归档摘要并删除容器，配合定期孤儿容器清理，防止 50 GB 磁盘爆盘；`completed_cleanup_grace`（比赛示例 180s）让过早 complete 的项目在被多 Flag 门禁 reopen 时仍保有原容器内的文件与会话。
