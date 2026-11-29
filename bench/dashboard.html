@@ -939,7 +939,7 @@ function renderQueue() {
   });
   // Running question first, then the orchestrator's launch order (what runs next on top),
   // then the rest of the unfinished work, finished questions last.
-  const schedRank = q => (['running', 'external_active'].includes(q.states.schedule.code) ? 0
+  const schedRank = q => (['running', 'launching', 'external_active'].includes(q.states.schedule.code) ? 0
     : (q.queue_position ? 1 : (q.states.schedule.code === 'revisit' ? 2 : (q.complete ? 4 : 3))));
   qs.sort((a, b) => schedRank(a) - schedRank(b) || (a.queue_position || 999) - (b.queue_position || 999) || a.id.localeCompare(b.id));
 

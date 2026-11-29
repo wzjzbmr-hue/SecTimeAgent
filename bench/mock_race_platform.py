@@ -1867,7 +1867,7 @@ class MockRacePlatformState:
             running_by_kind = {
                 kind: [view["id"] for view in questions_view
                        if (view["has_scene"] is (kind == "scene"))
-                       and (view["states"]["schedule"]["code"] in ("running", "external_active")
+                       and (view["states"]["schedule"]["code"] in ("running", "launching", "external_active")
                             or view["states"]["env"]["code"] in ("starting", "running"))]
                 for kind in ("scene", "attachment")
             }
